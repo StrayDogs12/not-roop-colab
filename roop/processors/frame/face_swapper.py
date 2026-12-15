@@ -1,6 +1,7 @@
 from typing import Any, List, Callable
 import cv2
 import insightface
+import os
 import threading
 
 import roop.globals
@@ -9,10 +10,15 @@ from roop.core import update_status
 from roop.face_analyser import get_one_face, get_many_faces
 from roop.typing import Face, Frame
 from roop.utilities import conditional_download, resolve_relative_path, is_image, is_video
+from roop.occlusion import check_dependencies, composite_preserving_occlusions, get_occlusion_alpha
 
 FACE_SWAPPER = None
 THREAD_LOCK = threading.Lock()
 NAME = 'ROOP.FACE-SWAPPER'
+
+
+def _enabled(variable: str) -> bool:
+    return os.environ.get(variable, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 def get_face_swapper() -> Any:
@@ -20,20 +26,27 @@ def get_face_swapper() -> Any:
 
     with THREAD_LOCK:
         if FACE_SWAPPER is None:
-            # model_path = resolve_relative_path('../inswapper_128.onnx')
-            model_path ='/content/roop/checkpoints/inswapper_128.onnx'
-            # model_path ='/content/roop/checkpoints/inswapper_128.fp16.onnx'
+            model_path = '/content/roop/checkpoints/inswapper_128.onnx'
+            if not os.path.isfile(model_path):
+                model_path = resolve_relative_path('../../checkpoints/inswapper_128.onnx')
             FACE_SWAPPER = insightface.model_zoo.get_model(model_path, providers=roop.globals.execution_providers)
     return FACE_SWAPPER
 
 
 def pre_check() -> bool:
-    # download_directory_path = resolve_relative_path('../content/roop')
-    # conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx'])
+    if _enabled('ROOP_OCCLUSION_MASK'):
+        try:
+            check_dependencies()
+        except RuntimeError as error:
+            update_status(str(error), NAME)
+            return False
     return True
 
 
 def pre_start() -> bool:
+    if not _enabled('ROOP_I_HAVE_CONSENT'):
+        update_status('For consent-based use only. Set ROOP_I_HAVE_CONSENT=1 after confirming you have permission to use every identifiable person\'s likeness.', NAME)
+        return False
     if not is_image(roop.globals.source_path):
         update_status('Select an image for source path.', NAME)
         return False
@@ -48,7 +61,6 @@ def pre_start() -> bool:
 
 def post_process() -> None:
     global FACE_SWAPPER
-
     FACE_SWAPPER = None
 
 
@@ -58,12 +70,22 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
 
 def process_frame(source_face: Face, temp_frame: Frame) -> Frame:
     if roop.globals.many_faces:
-        if many_faces := get_many_faces(temp_frame):
-            for target_face in many_faces:
-                temp_frame = swap_face(source_face, target_face, temp_frame)
-    elif target_face := get_one_face(temp_frame):
-        temp_frame = swap_face(source_face, target_face, temp_frame)
-    return temp_frame
+        target_faces = get_many_faces(temp_frame) or []
+    else:
+        target_face = get_one_face(temp_frame)
+        target_faces = [target_face] if target_face else []
+    if not target_faces:
+        return temp_frame
+
+    original_frame = temp_frame.copy()
+    result = original_frame.copy()
+    for target_face in target_faces:
+        result = swap_face(source_face, target_face, result)
+
+    if _enabled('ROOP_OCCLUSION_MASK'):
+        alpha = get_occlusion_alpha(original_frame, target_faces)
+        result = composite_preserving_occlusions(original_frame, result, alpha)
+    return result
 
 
 def process_frames(source_path: str, temp_frame_paths: List[str], update: Callable[[], None]) -> None:

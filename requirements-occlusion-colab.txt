@@ -1,0 +1,4 @@
+# Optional foreground hand landmarks. Install only when ROOP_OCCLUSION_MASK=1.
+mediapipe>=0.10.20
+# torchvision is normally installed with the existing PyTorch/GFPGAN stack; install a
+# torchvision build matching the runtime's PyTorch if it is not already available.

@@ -1,10 +1,11 @@
 """Optional masks that keep detected foreground hands and objects above swapped faces.
 
 This module is intentionally lazy: the optional vision models are imported and loaded
-only when ROOP_OCCLUSION_MASK=1 is set. It uses MediaPipe Hands for hand polygons and
-torchvision Mask R-CNN for non-person COCO objects.
+only when ROOP_OCCLUSION_MASK=1 is set. It uses the MediaPipe Tasks HandLandmarker API
+for hand polygons and torchvision Mask R-CNN for non-person COCO objects.
 """
 from typing import Any, List, Sequence, Tuple
+import os
 import threading
 
 import cv2
@@ -19,7 +20,7 @@ _MODEL_LOCK = threading.Lock()
 def check_dependencies() -> None:
     """Fail early with a useful error when optional mask dependencies are missing."""
     try:
-        import mediapipe  # noqa: F401
+        import mediapipe as mp
         import torch  # noqa: F401
         import torchvision  # noqa: F401
     except ImportError as error:
@@ -27,6 +28,11 @@ def check_dependencies() -> None:
             "Occlusion masks need MediaPipe, PyTorch and torchvision. "
             "Install the optional dependencies in requirements-occlusion-colab.txt."
         ) from error
+    if not hasattr(mp, "tasks") or not hasattr(mp.tasks, "vision"):
+        raise RuntimeError(
+            "Occlusion masks require the MediaPipe Tasks API (mediapipe>=0.10.31). "
+            "The legacy mp.solutions API is not available in current MediaPipe releases."
+        )
 
 
 def _load_models() -> Tuple[Any, Any, Any]:
@@ -36,6 +42,7 @@ def _load_models() -> Tuple[Any, Any, Any]:
             check_dependencies()
             import mediapipe as mp
             import torch
+            from roop.utilities import conditional_download, resolve_relative_path
             from torchvision.models.detection import (
                 MaskRCNN_ResNet50_FPN_Weights,
                 maskrcnn_resnet50_fpn,
@@ -45,12 +52,19 @@ def _load_models() -> Tuple[Any, Any, Any]:
             _TORCH_DEVICE = torch.device(
                 "cuda" if "CUDAExecutionProvider" in execution_providers and torch.cuda.is_available() else "cpu"
             )
-            _HANDS = mp.solutions.hands.Hands(
-                static_image_mode=True,
-                max_num_hands=4,
-                min_detection_confidence=0.35,
-                min_tracking_confidence=0.35,
+            hand_model_path = resolve_relative_path('../checkpoints/hand_landmarker.task')
+            if not os.path.isfile(hand_model_path):
+                conditional_download(os.path.dirname(hand_model_path), [
+                    'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
+                ])
+            hand_options = mp.tasks.vision.HandLandmarkerOptions(
+                base_options=mp.tasks.BaseOptions(model_asset_path=hand_model_path),
+                running_mode=mp.tasks.vision.RunningMode.IMAGE,
+                num_hands=4,
+                min_hand_detection_confidence=0.35,
+                min_hand_presence_confidence=0.35,
             )
+            _HANDS = mp.tasks.vision.HandLandmarker.create_from_options(hand_options)
             weights = MaskRCNN_ResNet50_FPN_Weights.DEFAULT
             _OBJECT_SEGMENTER = maskrcnn_resnet50_fpn(
                 weights=weights,
@@ -87,11 +101,14 @@ def _hand_mask(frame: np.ndarray, hands: Any, targets: Sequence[Tuple[float, flo
     height, width = frame.shape[:2]
     output = np.zeros((height, width), dtype=np.uint8)
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    result = hands.process(rgb)
-    for landmarks in result.multi_hand_landmarks or []:
+    import mediapipe as mp
+
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    result = hands.detect(mp_image)
+    for landmarks in result.hand_landmarks or []:
         points = np.array([
             [int(np.clip(point.x * width, 0, width - 1)), int(np.clip(point.y * height, 0, height - 1))]
-            for point in landmarks.landmark
+            for point in landmarks
         ], dtype=np.int32)
         if len(points) < 3:
             continue

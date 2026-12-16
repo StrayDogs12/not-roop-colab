@@ -1,0 +1,2 @@
+# Optional target-face contour mask. Installed only when ROOP_FACE_CONTOUR_MASK=1.
+mediapipe>=0.10.31

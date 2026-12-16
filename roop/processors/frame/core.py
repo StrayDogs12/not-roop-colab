@@ -28,8 +28,17 @@ def load_frame_processor_module(frame_processor: str) -> Any:
         for method_name in FRAME_PROCESSORS_INTERFACE:
             if not hasattr(frame_processor_module, method_name):
                 raise NotImplementedError
-    except ModuleNotFoundError:
-        sys.exit(f'Frame processor {frame_processor} not found.')
+    except ModuleNotFoundError as error:
+        expected_module = f'roop.processors.frame.{frame_processor}'
+        if error.name in (expected_module, 'roop.processors.frame'):
+            sys.exit(f'Frame processor {frame_processor} not found.')
+        # A dependency imported by an existing processor can also raise
+        # ModuleNotFoundError. Do not misreport that as a missing processor.
+        missing = error.name or 'unknown module'
+        raise RuntimeError(
+            f'Could not initialize frame processor {frame_processor}: '
+            f'missing dependency/module {missing!r}.'
+        ) from error
     except NotImplementedError:
         sys.exit(f'Frame processor {frame_processor} not implemented correctly.')
     return frame_processor_module

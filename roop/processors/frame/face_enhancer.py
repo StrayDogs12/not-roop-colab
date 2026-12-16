@@ -4,7 +4,6 @@ import threading
 
 import cv2
 import numpy as np
-from gfpgan.utils import GFPGANer
 
 import roop.globals
 import roop.processors.frame.core
@@ -40,6 +39,13 @@ def _device_for_torch(torch: Any) -> Any:
 
 
 def _load_gfpgan() -> Any:
+    try:
+        from gfpgan.utils import GFPGANer
+    except ImportError as error:
+        raise RuntimeError(
+            'GFPGAN is selected but its package is unavailable. Install the repository requirements '
+            'or select CodeFormer/GPEN if their dependencies are configured.'
+        ) from error
     model_path = _model_path('GFPGANv1.4.pth')
     if not os.path.isfile(model_path):
         conditional_download(os.path.dirname(model_path), [

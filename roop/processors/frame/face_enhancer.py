@@ -85,7 +85,7 @@ def _load_gpen() -> Any:
         from modelscope.utils.constant import Tasks
     except ImportError as error:
         raise RuntimeError(
-            'GPEN-BFR-2048 is optional. Install modelscope[cv] from the official ModelScope instructions first.'
+            'GPEN-BFR-2048 requires ModelScope. On Colab Python 3.13, install the minimal ModelScope package; if CV pipeline dependencies are missing, use Python 3.12 or select GFPGAN.'
         ) from error
     # ModelScope is the upstream-authorized source for the 2048 checkpoint.
     return pipeline(
@@ -143,7 +143,7 @@ def pre_check() -> bool:
         try:
             import modelscope  # noqa: F401
         except ImportError:
-            update_status('Install modelscope[cv] before selecting GPEN.', NAME)
+            update_status('Install ModelScope before selecting GPEN. On Python 3.13, if CV pipeline dependencies are missing, use Python 3.12 or select GFPGAN.', NAME)
             return False
     return True
 

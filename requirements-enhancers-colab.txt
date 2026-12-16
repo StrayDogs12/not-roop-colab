@@ -1,3 +1,5 @@
-# Optional GPEN-BFR-2048 backend. Install only when ROOP_FACE_ENHANCER=gpen.
-# Follow the official ModelScope install page for a build compatible with this Colab runtime.
-modelscope[cv]
+# Optional GPEN-BFR-2048 backend. Do not download or commit model weights here.
+# Colab Python 3.13: prefer the minimal package to avoid the very large [cv] extra,
+# whose dependency bundle can fail resolution. Full CV extras are more suitable for
+# a compatible Python 3.12 runtime if the pipeline reports missing optional modules.
+modelscope==1.40.3

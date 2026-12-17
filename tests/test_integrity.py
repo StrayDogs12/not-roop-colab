@@ -59,8 +59,18 @@ def load_isolated(module_name: str, path: Path, extra_stubs: dict):
     base.update(extra_stubs)
     spec = importlib.util.spec_from_file_location(module_name, path)
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, base):
+    # patch.dict would also drop everything the module imports while executing. cv2 and numpy cannot be
+    # initialised twice in one process, so only the stubs above are undone here.
+    saved = {name: sys.modules.get(name) for name in base}
+    sys.modules.update(base)
+    try:
         spec.loader.exec_module(module)
+    finally:
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
     return module
 
 

@@ -159,7 +159,7 @@ class CodeformerCheckoutTests(unittest.TestCase):
         self.assertTrue(callable(codeformer))
 
 
-    def test_load_codeformer_class_prefers_a_working_import(self):
+    def test_plain_import_mode_uses_an_installed_basicsr(self):
         arch = types.ModuleType('basicsr.archs.codeformer_arch')
         class FromPackage:  # noqa: D101 - stand-in for a properly installed basicsr
             pass
@@ -169,10 +169,43 @@ class CodeformerCheckoutTests(unittest.TestCase):
             'basicsr.archs': types.ModuleType('basicsr.archs'),
             'basicsr.archs.codeformer_arch': arch,
         }
-        with patch.dict(sys.modules, packages), patch.dict(os.environ, {'ROOP_CODEFORMER_ROOT': self.root}):
+        with patch.dict(sys.modules, packages), patch.dict(os.environ, {'ROOP_CODEFORMER_ROOT': self.root,
+                                                                      'ROOP_CODEFORMER_IMPORT': 'plain'}):
             codeformer, source = loader.load_codeformer_class()
         self.assertIs(codeformer, FromPackage)
         self.assertEqual(source, 'basicsr import')
+
+    def test_the_isolated_default_does_not_write_into_a_shared_registry(self):
+        """By default CodeFormer is read from disk, so the registry gfpgan uses stays untouched.
+
+        That is the ResNetArcFace clash: whoever registers second aborts the import, and a loader that
+        wrote into the shared registry would bring the clash straight back.
+        """
+        class SentinelRegistry:  # stands in for the installed BasicSR ARCH_REGISTRY
+            def __init__(self):
+                self.names = []
+
+            def register(self, obj=None, suffix=None, **_kwargs):
+                def decorator(cls):
+                    self.names.append(cls.__name__)
+                    return cls
+                return decorator(obj) if isinstance(obj, type) else decorator
+
+        registry_module = types.ModuleType('basicsr.utils.registry')
+        registry_module.ARCH_REGISTRY = SentinelRegistry()
+        packages = {
+            'basicsr': types.ModuleType('basicsr'),
+            'basicsr.archs': types.ModuleType('basicsr.archs'),
+            'basicsr.utils': types.ModuleType('basicsr.utils'),
+            'basicsr.utils.registry': registry_module,
+        }
+        with patch.dict(sys.modules, packages), patch.dict(os.environ, {'ROOP_CODEFORMER_ROOT': self.root}):
+            codeformer, source = loader.load_codeformer_class()
+            self.assertEqual(codeformer.__name__, 'CodeFormer')
+            self.assertIn('file load', source)
+            self.assertEqual(registry_module.ARCH_REGISTRY.names, [],
+                             'the isolated load registered into the shared registry')
+            self.assertEqual(basicsr_names(), sorted(packages), 'stub basicsr modules were left behind')
 
     def test_no_checkout_produces_an_actionable_message(self):
         missing = os.path.join(self.tmp, 'absent')

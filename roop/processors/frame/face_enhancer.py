@@ -9,7 +9,7 @@ import numpy as np
 
 import roop.globals
 import roop.processors.frame.core
-from roop import diagnostics
+from roop import arch_registry, diagnostics
 from roop.core import update_status
 from roop.face_analyser import get_many_faces
 from roop.typing import Frame, Face
@@ -79,17 +79,59 @@ def _device_for_torch(torch: Any) -> Any:
 
 
 def _load_gfpgan() -> Any:
-    try:
-        from gfpgan.utils import GFPGANer
-    except ImportError as error:
+    """Import gfpgan and build the enhancer, clearing BasicSR registry clashes on the way.
+
+    Importing `gfpgan.utils` executes `gfpgan/archs/__init__.py`, which auto-imports every `*_arch.py`
+    in that folder, and the same happens inside `basicsr.archs`. Both trees contain an `arcface_arch`
+    that registers the plain name `ResNetArcFace`, so when the CodeFormer checkout shadows the installed
+    BasicSR (its `basicsr` does carry arcface_arch, the fork pip-installed by wise.py does not) the second
+    registration raises an AssertionError and GFPGAN cannot be imported at all. That is a bookkeeping
+    clash between two copies of the same network, not a missing dependency, so it is repaired and logged
+    instead of aborting the run: first make the installed package win again, then, if two copies still
+    share one registry, let the newer registration overwrite the older one.
+    """
+    root = _codeformer_root()
+    for action in arch_registry.unshadow_checkout([root] if root else []):
+        update_status(f'GFPGAN import prepared: {action}', NAME)
+        diagnostics.warn(f'{NAME}: {action}')
+    attempts = arch_registry.MAX_RECOVERY_ATTEMPTS
+    last_error: BaseException = RuntimeError('gfpgan.utils was never imported.')
+    gfpganer: Any = None
+    for attempt in range(1, attempts + 1):
+        try:
+            from gfpgan.utils import GFPGANer
+        except ImportError as error:
+            if arch_registry.collision(error) is None:
+                raise RuntimeError(
+                    f'GFPGAN is selected but importing gfpgan.utils failed: {error!r}. Install the repository '
+                    'requirements or select CodeFormer/GPEN if their dependencies are configured.'
+                ) from error
+            last_error = error
+        except Exception as error:  # noqa: BLE001 - AssertionError from the basicsr registry is usual
+            if arch_registry.collision(error) is None:
+                raise
+            last_error = error
+        else:
+            gfpganer = GFPGANer
+            break
+        notes: List[str] = []
+        actions = arch_registry.recover(last_error, roots=[root] if root else [], report=notes.append)
+        details = arch_registry.collision(last_error) or ('?', '?')
+        update_status(f"gfpgan could not be imported (attempt {attempt}/{attempts}): an architecture named "
+                      f"'{details[0]}' was registered twice in the '{details[1]}' registry. "
+                      + ('; '.join(actions) if actions else 'nothing could be undone'), NAME)
+        for note in notes:
+            diagnostics.warn(f'{NAME}: {note}')
+    else:
         raise RuntimeError(
-            f'GFPGAN is selected but importing gfpgan.utils failed: {error!r}. Install the repository '
-            'requirements or select CodeFormer/GPEN if their dependencies are configured.'
-        ) from error
+            f'gfpgan still cannot be imported after {attempts} attempts to clear the registry clash: '
+            f'{last_error!r}. Restart the runtime (Runtime > Restart session) so the CodeFormer folder is no '
+            'longer on PYTHONPATH, keep one enhancer selected per run, or select CodeFormer instead.'
+        ) from last_error
     model_path = _ensure_weight('GFPGANv1.4.pth',
                                 'https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth')
     update_status(f'GFPGAN weights {model_path} ({os.path.getsize(model_path)} bytes)', NAME)
-    return GFPGANer(model_path=model_path, upscale=1, device=get_device())
+    return gfpganer(model_path=model_path, upscale=1, device=get_device())
 
 
 def _load_codeformer() -> Any:
@@ -244,6 +286,9 @@ def _select_state_dict(checkpoint: Any, model_path: str) -> Any:
 
 
 def _load_gpen() -> Any:
+    root = _codeformer_root()
+    for action in arch_registry.unshadow_checkout([root] if root else []):
+        update_status(f'GPEN import prepared: {action}', NAME)
     try:
         from modelscope.pipelines import pipeline
         from modelscope.utils.constant import Tasks
@@ -258,21 +303,93 @@ def _load_gpen() -> Any:
     )
 
 
+BUILDERS = {
+    'gfpgan': '_load_gfpgan',
+    'codeformer': '_load_codeformer',
+    'gpen': '_load_gpen',
+}
+
+# Order tried when the selected enhancer cannot start. CodeFormer is only ever used as a fallback when
+# its non-commercial licence was accepted, GFPGAN and GPEN need no such confirmation from roop.
+FALLBACK_ORDER = {
+    'gfpgan': ('codeformer', 'gpen'),
+    'codeformer': ('gfpgan', 'gpen'),
+    'gpen': ('gfpgan', 'codeformer'),
+}
+CONSENT_ENV = 'ROOP_CODEFORMER_CONSENT'
+TRUTHY = ('1', 'true', 'yes', 'on')
+
+
+def _flag(name: str, default: bool = True) -> bool:
+    value = os.environ.get(name, '').strip().lower()
+    if not value:
+        return default
+    return value in TRUTHY
+
+
+def _fallback_candidates(selected: str) -> List[str]:
+    """Other enhancers worth trying, honouring ROOP_ENHANCER_FALLBACK=0 for a strict run."""
+    if not _flag('ROOP_ENHANCER_FALLBACK', True):
+        return []
+    return [name for name in FALLBACK_ORDER.get(selected, ('gfpgan',)) if name in BUILDERS]
+
+
+def _fallback_allowed(name: str) -> bool:
+    if name != 'codeformer':
+        return True
+    return os.environ.get(CONSENT_ENV, '').strip().lower() in TRUTHY
+
+
 def get_face_enhancer() -> Any:
-    global FACE_ENHANCER, FACE_ENHANCER_MODEL
+    """Build (and cache) the enhancer, falling back loudly when the selected one cannot start.
+
+    A frame processor that refuses to start stops the whole run, which is the honest thing to do, but a
+    clash inside a shared registry is repairable and an unavailable package is a legitimate user choice.
+    So: try the selection, then the alternatives, and never pretend the requested model was used - the
+    active model is reported, and `enhance_face` routes on it.
+    """
+    global FACE_ENHANCER, FACE_ENHANCER_MODEL, CODEFORMER_DEVICE, ENHANCER_NOTE
     selected = _selected_model()
-    if selected not in ('gfpgan', 'codeformer', 'gpen'):
-        raise RuntimeError('ROOP_FACE_ENHANCER must be one of: gfpgan, codeformer, gpen.')
+    if selected not in BUILDERS:
+        raise RuntimeError('ROOP_FACE_ENHANCER must be one of: ' + ', '.join(sorted(BUILDERS)) + '.')
     with THREAD_LOCK:
-        if FACE_ENHANCER is None or FACE_ENHANCER_MODEL != selected:
-            if selected == 'gfpgan':
-                FACE_ENHANCER = _load_gfpgan()
-            elif selected == 'codeformer':
-                FACE_ENHANCER = _load_codeformer()
-            else:
-                FACE_ENHANCER = _load_gpen()
-            FACE_ENHANCER_MODEL = selected
-    return FACE_ENHANCER
+        if FACE_ENHANCER is not None and FACE_ENHANCER_MODEL == selected:
+            return FACE_ENHANCER
+        failures: List[str] = []
+        for name in [selected] + _fallback_candidates(selected):
+            if name != selected and not _fallback_allowed(name):
+                update_status(f'Skipping the {name} fallback: its weights are licensed for non-commercial '
+                              f'use only, and {CONSENT_ENV} is not set.', NAME)
+                failures.append(f'{name}: skipped, because its non-commercial licence was not confirmed '
+                                f'({CONSENT_ENV}=1)')
+                continue
+            try:
+                enhancer = globals()[BUILDERS[name]]()
+            except Exception as error:  # noqa: BLE001 - every attempt is reported before giving up
+                failures.append(f'{name}: {error}')
+                update_status(f'Could not load the {name} enhancer: {error}', NAME)
+                diagnostics.warn(f'{NAME}: {name} load failed: {error}')
+                # Drop the half-built model before the next attempt. clear_face_enhancer() cannot be
+                # called here: it also wants THREAD_LOCK, which this function already holds.
+                FACE_ENHANCER = None
+                FACE_ENHANCER_MODEL = None
+                CODEFORMER_DEVICE = None
+                ENHANCER_NOTE = ''
+                continue
+            if name != selected:
+                ENHANCER_NOTE = (f'{selected} could not be loaded, so faces were enhanced with {name} '
+                                 'instead. The result is not what you selected - read the reason above '
+                                 'before publishing it.')
+                diagnostics.warn(f'{NAME}: {ENHANCER_NOTE}')
+            update_status(f'Face enhancer ready: {name}', NAME)
+            FACE_ENHANCER, FACE_ENHANCER_MODEL = enhancer, name
+            return FACE_ENHANCER
+        raise RuntimeError('No face enhancer could be loaded. ' + ' | '.join(failures))
+
+
+def get_active_model() -> str:
+    """The enhancer really in memory, which differs from the selection after a fallback."""
+    return FACE_ENHANCER_MODEL or _selected_model()
 
 
 def get_device() -> str:
@@ -284,11 +401,12 @@ def get_device() -> str:
 
 
 def clear_face_enhancer() -> None:
-    global FACE_ENHANCER, FACE_ENHANCER_MODEL, CODEFORMER_DEVICE
+    global FACE_ENHANCER, FACE_ENHANCER_MODEL, CODEFORMER_DEVICE, ENHANCER_NOTE
     with THREAD_LOCK:
         FACE_ENHANCER = None
         FACE_ENHANCER_MODEL = None
         CODEFORMER_DEVICE = None
+        ENHANCER_NOTE = ''
 
 
 def pre_check() -> bool:
@@ -333,7 +451,11 @@ def pre_start() -> bool:
         update_status('The selected face enhancer returned no model instance.', NAME)
         diagnostics.warn(f'{NAME}: the enhancer returned no model instance.')
         return False
-    update_status(f'Face enhancer ready: {_selected_model()}', NAME)
+    active = get_active_model()
+    update_status(f'Face enhancer ready: {active}', NAME)
+    if active != _selected_model():
+        update_status(f'Note: the requested enhancer was {_selected_model()}; frames will be processed by '
+                      f'{active}. {ENHANCER_NOTE}', NAME)
     return True
 
 
@@ -393,7 +515,7 @@ def enhance_face(target_face: Face, temp_frame: Frame) -> Frame:
     before = temp_face.copy()
     with THREAD_SEMAPHORE:
         enhancer = get_face_enhancer()
-        selected = _selected_model()
+        selected = get_active_model()
         if selected == 'gfpgan':
             _, _, restored = enhancer.enhance(temp_face, paste_back=True)
         elif selected == 'codeformer':

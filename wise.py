@@ -98,6 +98,11 @@ models_info = [
     ('https://github.com/xinntao/facexlib/releases/download/v0.2.2/parsing_parsenet.pth', 'parsing_parsenet.pth', '/content/roop/gfpgan/weights/')
 ]
 
+# CodeFormer 权重约 359 MB，默认不下载（很多人只用 GFPGAN）。
+# 第 1 格勾选“预下载CodeFormer”后，会和其它模型并行下载到这里，run.py 就不再等文件。
+if os.environ.get('ROOP_FETCH_CODEFORMER') == '1':
+    models_info.append(('https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth', 'codeformer.pth', '/content/roop/models/'))
+
 def download_model(url, name, path):
     local_path = os.path.join(path, name)
     tmp_path = local_path + '.part'

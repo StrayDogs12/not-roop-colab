@@ -30,9 +30,16 @@ def get_face_swapper() -> Any:
 
     with THREAD_LOCK:
         if FACE_SWAPPER is None:
-            model_path = '/content/roop/checkpoints/inswapper_128.onnx'
+            # wise.py downloads into <checkout>/checkpoints; the old fallback resolved one level too
+            # high (../../ -> <parent of checkout>), so a local run could not find its own weights.
+            candidates = ['/content/roop/checkpoints/inswapper_128.onnx',
+                          resolve_relative_path('../checkpoints/inswapper_128.onnx'),
+                          resolve_relative_path('../../checkpoints/inswapper_128.onnx')]
+            model_path = next((path for path in candidates if os.path.isfile(path)), candidates[0])
             if not os.path.isfile(model_path):
-                model_path = resolve_relative_path('../../checkpoints/inswapper_128.onnx')
+                raise RuntimeError(
+                    f'inswapper_128.onnx was not found. Looked in: {", ".join(candidates)}. Rerun the Colab '
+                    'setup cell or download the model into <checkout>/checkpoints.')
             FACE_SWAPPER = insightface.model_zoo.get_model(model_path, providers=roop.globals.execution_providers)
     return FACE_SWAPPER
 

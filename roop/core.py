@@ -21,7 +21,7 @@ import roop.ui as ui
 from roop import diagnostics
 # from roop.predictor import predict_image, predict_video
 from roop.processors.frame.core import get_frame_processors_modules
-from roop.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path, files_are_identical, get_temp_directory_path
+from roop.utilities import get_model_directory, has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path, files_are_identical, get_temp_directory_path
 
 warnings.filterwarnings('ignore', category=FutureWarning, module='insightface')
 warnings.filterwarnings('ignore', category=UserWarning, module='torchvision')
@@ -264,9 +264,13 @@ def destroy() -> None:
 def run() -> None:
     parse_args()
     diagnostics.reset()
+    enhancer = os.environ.get('ROOP_FACE_ENHANCER', '').strip().lower()
+    enhancer_note = f' | face_enhancer: {enhancer or "gfpgan (default)"}' \
+        if 'face_enhancer' in roop.globals.frame_processors else ''
     update_status(f'Frame processors: {" ".join(roop.globals.frame_processors)} | encoder: '
                   f'{roop.globals.output_video_encoder} | providers: '
-                  f'{", ".join(roop.globals.execution_providers) or "none (cpu)"}', 'ROOP.SETUP')
+                  f'{", ".join(roop.globals.execution_providers) or "none (cpu)"}{enhancer_note} | '
+                  f'models: {get_model_directory()}', 'ROOP.SETUP')
     if not pre_check():
         fail('Pre-check failed: a supported Python or ffmpeg was not found. Nothing was processed.')
         return

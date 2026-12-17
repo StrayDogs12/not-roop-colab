@@ -218,27 +218,122 @@ def is_video(video_path: str) -> bool:
     return False
 
 
+WEIGHT_URLS = {
+    'GFPGANv1.4.pth': 'https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth',
+    'codeformer.pth': 'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth',
+}
+
+
+def get_model_directory() -> str:
+    """Folder that stores enhancer weights, matching the path wise.py downloads into.
+
+    wise.py puts GFPGANv1.4.pth in <checkout>/models, which is resolve_relative_path('../models').
+    The processors used to build <checkout>/roop/models instead, so a weight that was already on
+    disk stayed invisible and every session downloaded a second copy. ROOP_MODEL_DIR overrides it.
+    """
+    override = os.environ.get('ROOP_MODEL_DIR', '').strip()
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return os.path.abspath(override)
+    return resolve_relative_path('../models')
+
+
+def get_legacy_model_directories() -> List[str]:
+    """Older/wrong locations that may already hold a downloaded weight (reused, never written)."""
+    return [resolve_relative_path('models')]
+
+
+def find_model(filename: str) -> Optional[str]:
+    for directory in [get_model_directory()] + get_legacy_model_directories():
+        candidate = os.path.join(directory, filename)
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            return candidate
+    return None
+
+
+def read_file_head(path: str, size: int = 8) -> bytes:
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(size)
+    except OSError:
+        return b''
+
+
+def looks_like_torch_weight(path: str) -> bool:
+    """PyTorch saves are either a zip container (PK..) or a legacy pickle (byte >= 0x80)."""
+    head = read_file_head(path)
+    return head[:4] == b'PK\x03\x04' or (bool(head) and head[0] >= 0x80)
+
+
+def validate_weight(path: str, url: str) -> None:
+    if os.path.getsize(path) == 0:
+        raise RuntimeError(f'Downloaded {url} into {path}, but the file is empty. Rerun the setup cell '
+                           'or place the weight file there manually.')
+    if not looks_like_torch_weight(path):
+        preview = read_file_head(path, 200).decode('utf-8', 'replace').strip()
+        raise RuntimeError(
+            f'The file downloaded from {url} to {path} is not a PyTorch weight (it starts with '
+            f'{preview[:120]!r}). That usually means the link answered with an HTML error page: '
+            'check the release tag/asset name, or copy the weight into the models folder manually.')
+
+
 def conditional_download(download_directory_path: str, urls: List[str]) -> None:
     if not os.path.exists(download_directory_path):
         os.makedirs(download_directory_path)
     for url in urls:
         download_file_path = os.path.join(download_directory_path, os.path.basename(url))
+        partial_path = download_file_path + '.part'
         if os.path.isfile(download_file_path) and os.path.getsize(download_file_path) == 0:
             print(f'[ROOP.DOWNLOAD] {download_file_path} is an empty leftover from an interrupted run; '
                   'downloading again.')
             os.remove(download_file_path)
+        if os.path.isfile(partial_path):
+            # A killed cell leaves a half file behind; keeping it would hide a truncated download
+            # behind a confusing torch.load error later.
+            print(f'[ROOP.DOWNLOAD] removing unfinished {os.path.basename(partial_path)} '
+                  f'({os.path.getsize(partial_path)} bytes).')
+            os.remove(partial_path)
         if not os.path.exists(download_file_path):
             try:
                 request = urllib.request.urlopen(url)  # type: ignore[attr-defined]
                 total = int(request.headers.get('Content-Length', 0))
-                with tqdm(total=total, desc='Downloading', unit='B', unit_scale=True,
-                          unit_divisor=1024) as progress:
-                    urllib.request.urlretrieve(url, download_file_path, reporthook=lambda count, block_size, total_size: progress.update(block_size))  # type: ignore[attr-defined]
+                request.close()
+                with tqdm(total=total, desc=os.path.basename(download_file_path), unit='B',
+                          unit_scale=True, unit_divisor=1024) as progress:
+                    urllib.request.urlretrieve(url, partial_path, reporthook=lambda count, block_size, total_size: progress.update(block_size))  # type: ignore[attr-defined]
+                if total and os.path.getsize(partial_path) != total:
+                    raise RuntimeError(f'transfer stopped at {os.path.getsize(partial_path)} of {total} bytes')
+                validate_weight(partial_path, url)
+                os.replace(partial_path, download_file_path)
+                print(f'[ROOP.DOWNLOAD] {os.path.basename(download_file_path)} ready '
+                      f'({os.path.getsize(download_file_path)} bytes) in {download_directory_path}.')
             except Exception as error:
-                if os.path.isfile(download_file_path) and os.path.getsize(download_file_path) == 0:
-                    os.remove(download_file_path)
+                if os.path.isfile(partial_path):
+                    try:
+                        os.remove(partial_path)
+                    except OSError:
+                        pass
                 raise RuntimeError(f'Could not download {url} to {download_file_path} ({error!r}). Rerun the '
                                    'setup cell, or place the weight file there manually.') from error
+
+
+def ensure_weight(filename: str, url: str = '') -> str:
+    """Return a usable local weight path, downloading it into the models folder when it is absent."""
+    existing = find_model(filename)
+    if existing:
+        return existing
+    weight_url = url or WEIGHT_URLS.get(filename, '')
+    if not weight_url:
+        raise RuntimeError(f'No download URL is registered for {filename}; place it in '
+                           f'{get_model_directory()} manually.')
+    conditional_download(get_model_directory(), [weight_url])
+    target = os.path.join(get_model_directory(), filename)
+    if not os.path.isfile(target):
+        raise RuntimeError(f'{filename} is missing from {get_model_directory()} and the download from '
+                           f'{weight_url} did not produce it. Check the connection or copy the file there '
+                           'manually.')
+    return target
+
 
 
 def resolve_relative_path(path: str) -> str:

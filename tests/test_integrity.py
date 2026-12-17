@@ -5,8 +5,10 @@ printed "output saved" even though no face had been swapped or enhanced.
 """
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -22,6 +24,25 @@ import roop.globals as globals_module  # noqa: E402
 import roop.diagnostics as diagnostics  # noqa: E402
 
 
+class FakeTqdm:
+    """Minimal tqdm stand-in: iterable, and usable as a context manager for download progress."""
+
+    def __init__(self, iterable=None, *args, **kwargs):
+        self.iterable = list(iterable) if iterable is not None else []
+
+    def __iter__(self):
+        return iter(self.iterable)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def update(self, count=1):
+        return None
+
+
 def make_module(name: str, **attrs) -> types.ModuleType:
     module = types.ModuleType(name)
     for key, value in attrs.items():
@@ -33,7 +54,7 @@ def load_isolated(module_name: str, path: Path, extra_stubs: dict):
     """Import one roop module on its own, faking only the third-party and heavy roop imports."""
     base = {
         'psutil': make_module('psutil', virtual_memory=lambda: types.SimpleNamespace(total=8 * 1024 ** 3)),
-        'tqdm': make_module('tqdm', tqdm=lambda iterable=None, *a, **k: iter(list(iterable or []))),
+        'tqdm': make_module('tqdm', tqdm=FakeTqdm),
     }
     base.update(extra_stubs)
     spec = importlib.util.spec_from_file_location(module_name, path)
@@ -319,6 +340,62 @@ class FfmpegTests(unittest.TestCase):
             second.unlink(missing_ok=True)
 
 
+def swapper_source() -> str:
+    return (ROOP_DIR / 'processors' / 'frame' / 'face_swapper.py').read_text()
+
+
+def load_face_swapper():
+    return load_isolated('test_face_swapper', ROOP_DIR / 'processors' / 'frame' / 'face_swapper.py', {
+        'roop.core': make_module('roop.core', update_status=lambda *a, **k: None),
+        'roop.face_analyser': make_module('roop.face_analyser', get_many_faces=lambda *_: []),
+        'roop.typing': make_module('roop.typing', Face=dict, Frame=object),
+        'insightface': make_module('insightface', model_zoo=types.SimpleNamespace(get_model=lambda *a, **k: object())),
+    })
+
+
+class SwapperWeightLookupTests(unittest.TestCase):
+    def setUp(self):
+        self.swapper = load_face_swapper()
+        self.tmp = tempfile.mkdtemp(prefix='roop-swapper-')
+        self.weight = Path(self.tmp) / 'checkpoints' / 'inswapper_128.onnx'
+        self.weight.parent.mkdir(parents=True, exist_ok=True)
+        self.weight.write_bytes(b'onnx')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def resolve_like_checkout(self, path):
+        return os.path.abspath(os.path.join(self.tmp, 'roop', path))
+
+    def test_a_local_checkout_weight_is_used(self):
+        recorded = {}
+
+        def fake_get_model(model_path, providers=None):
+            recorded['path'] = model_path
+            return object()
+
+        self.swapper.FACE_SWAPPER = None
+        self.swapper.insightface = types.SimpleNamespace(model_zoo=types.SimpleNamespace(get_model=fake_get_model))
+        with patch.object(self.swapper, 'resolve_relative_path', side_effect=self.resolve_like_checkout), \
+                patch.object(os.path, 'isfile', lambda candidate: candidate == str(self.weight)):
+            self.swapper.get_face_swapper()
+        self.assertEqual(recorded['path'], str(self.weight))
+
+    def test_a_missing_weight_raises_instead_of_loading_a_bogus_path(self):
+        self.swapper.FACE_SWAPPER = None
+        self.swapper.insightface = types.SimpleNamespace(model_zoo=types.SimpleNamespace(
+            get_model=lambda *a, **k: self.fail('get_model must not run without a weight file')))
+        with patch.object(self.swapper, 'resolve_relative_path', side_effect=self.resolve_like_checkout), \
+                patch.object(os.path, 'isfile', lambda candidate: False):
+            with self.assertRaisesRegex(RuntimeError, 'inswapper_128.onnx was not found'):
+                self.swapper.get_face_swapper()
+
+    def test_colab_path_is_still_first_choice(self):
+        self.assertIn('/content/roop/checkpoints/inswapper_128.onnx', swapper_source())
+        self.assertLess(swapper_source().index('/content/roop/checkpoints'),
+                        swapper_source().index("resolve_relative_path('../checkpoints"))
+
+
 class EnhancerGuardTests(unittest.TestCase):
     def setUp(self):
         self.enhancer = load_face_enhancer()
@@ -329,19 +406,36 @@ class EnhancerGuardTests(unittest.TestCase):
         Path(globals_module.target_path).write_bytes(b'movie')
 
     def test_missing_weights_raise_instead_of_running_blind(self):
+        def refuse(filename, url=''):
+            raise RuntimeError(f'Could not download {url} to /content/roop/models/{filename}')
+
         missing = str(Path(self.tmp_dir) / 'GFPGANv1.4.pth')
-        with patch.object(self.enhancer, '_model_path', return_value=missing), \
-                patch.object(self.enhancer, 'conditional_download', lambda *a, **k: None):
-            with self.assertRaisesRegex(RuntimeError, 'is missing from'):
+        with patch.object(self.enhancer, 'ensure_weight', side_effect=refuse), \
+                patch.object(self.enhancer, 'get_model_directory', return_value=self.tmp_dir):
+            with self.assertRaisesRegex(RuntimeError, 'is not usable in'):
                 self.enhancer._ensure_weight('GFPGANv1.4.pth', 'https://example.invalid/GFPGANv1.4.pth')
+
+    def test_model_path_prefers_a_weight_that_is_already_on_disk(self):
+        # wise.py downloads GFPGANv1.4.pth into <checkout>/models; the loader must look there and not
+        # re-fetch 350 MB because of a folder that differs by one level.
+        weight = Path(self.tmp_dir) / 'models' / 'GFPGANv1.4.pth'
+        weight.parent.mkdir(parents=True, exist_ok=True)
+        weight.write_bytes(b'PK\x03\x04weights')
+        with patch.object(self.enhancer, 'find_model', return_value=None), \
+                patch.object(self.enhancer, 'get_model_directory', return_value=str(Path(self.tmp_dir) / 'models')):
+            self.assertEqual(self.enhancer._model_path('GFPGANv1.4.pth'), str(weight))
+        with patch.object(self.enhancer, 'find_model', return_value=str(weight)):
+            self.assertEqual(self.enhancer._model_path('GFPGANv1.4.pth'), str(weight))
 
     def test_codeformer_checkout_is_added_to_sys_path(self):
         root = os.path.join(self.tmp_dir, 'CodeFormer')
-        os.makedirs(root, exist_ok=True)
+        os.makedirs(os.path.join(root, 'basicsr', 'archs'), exist_ok=True)
         with patch.dict(os.environ, {'ROOP_CODEFORMER_ROOT': root}):
             self.enhancer._add_codeformer_to_path()
             self.assertIn(root, sys.path)
             self.assertEqual(self.enhancer._codeformer_root(), root)
+            self.enhancer._add_codeformer_to_path()  # idempotent
+            self.assertEqual(sys.path.count(root), 1)
         sys.path.remove(root)
 
     def test_pre_start_loads_the_model_once_and_reports_failure(self):

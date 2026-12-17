@@ -2,6 +2,7 @@ from typing import Any, List, Callable
 import os
 import sys
 import threading
+import zipfile
 
 import cv2
 import numpy as np
@@ -12,7 +13,8 @@ from roop import diagnostics
 from roop.core import update_status
 from roop.face_analyser import get_many_faces
 from roop.typing import Frame, Face
-from roop.utilities import conditional_download, is_image, is_video
+from roop.codeformer_loader import find_codeformer_root, load_codeformer_class
+from roop.utilities import ensure_weight, find_model, get_model_directory, is_image, is_video
 
 FACE_ENHANCER = None
 FACE_ENHANCER_MODEL = None
@@ -27,38 +29,32 @@ def _selected_model() -> str:
 
 
 def _model_path(filename: str) -> str:
-    directory = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../models'))
-    os.makedirs(directory, exist_ok=True)
-    return os.path.join(directory, filename)
+    """Path for a weight, preferring a copy that already exists (wise.py downloads into <checkout>/models)."""
+    return find_model(filename) or os.path.join(get_model_directory(), filename)
 
 
 def _ensure_weight(filename: str, url: str) -> str:
     """Return the local weight path, downloading it when missing, and prove it landed."""
-    path = _model_path(filename)
-    if not os.path.isfile(path):
-        conditional_download(os.path.dirname(path), [url])
-    if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        raise RuntimeError(
-            f'{filename} is missing from {os.path.dirname(path)}. Download it manually or check the '
-            f'connection to {url}'
-        )
-    return path
+    try:
+        return ensure_weight(filename, url)
+    except Exception as error:  # noqa: BLE001 - re-raised with the enhancer context
+        raise RuntimeError(f'{filename} is not usable in {get_model_directory()}: {error}') from error
 
 
 def _codeformer_root() -> str:
-    return os.environ.get('ROOP_CODEFORMER_ROOT', '/content/CodeFormer').strip()
+    return find_codeformer_root() or os.environ.get('ROOP_CODEFORMER_ROOT', '').strip()
 
 
 def _add_codeformer_to_path() -> None:
     """Make the cloned CodeFormer repository importable.
 
-    The pip BasicSR build does not ship codeformer_arch, so the architecture only resolves when
-    the official CodeFormer checkout is on sys.path (the Colab notebook clones it to
-    /content/CodeFormer and exports PYTHONPATH). Doing the insert here keeps the run working even
-    when PYTHONPATH was set after the process started.
+    The pip BasicSR build does not ship codeformer_arch, so the architecture only resolves when the
+    official CodeFormer checkout is on sys.path (the Colab notebook clones it to /content/CodeFormer
+    and exports PYTHONPATH). The insert happens here too, so a PYTHONPATH set after the process
+    started is still honoured.
     """
     root = _codeformer_root()
-    if root and os.path.isdir(root) and root not in sys.path:
+    if root and root not in sys.path:
         sys.path.insert(0, root)
 
 
@@ -86,18 +82,16 @@ def _load_gfpgan() -> Any:
 
 def _load_codeformer() -> Any:
     global CODEFORMER_DEVICE
-    _add_codeformer_to_path()
     try:
         import torch
-        from basicsr.archs.codeformer_arch import CodeFormer
     except ImportError as error:
         raise RuntimeError(
-            f'CodeFormer is selected but importing it failed: {error!r}. Clone the official repository '
-            f'and point ROOP_CODEFORMER_ROOT at it (currently {_codeformer_root() or "unset"}); the pip '
-            'BasicSR build has no codeformer_arch. Use is restricted to non-commercial purposes by the '
-            'upstream license.'
+            f'CodeFormer is selected but PyTorch is not importable: {error!r}. Rerun the setup cell '
+            '(wise.py installs the torch/torchvision stack).'
         ) from error
 
+    CodeFormer, source = load_codeformer_class()
+    update_status(f'CodeFormer architecture loaded ({source})', NAME)
     model_path = _ensure_weight('codeformer.pth',
                                 'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth')
     update_status(f'CodeFormer weights {model_path} ({os.path.getsize(model_path)} bytes)', NAME)
@@ -109,11 +103,41 @@ def _load_codeformer() -> Any:
         n_layers=9,
         connect_list=['32', '64', '128', '256'],
     ).to(CODEFORMER_DEVICE)
-    checkpoint = torch.load(model_path, map_location='cpu')
-    state = checkpoint.get('params_ema', checkpoint.get('params', checkpoint))
-    model.load_state_dict(state, strict=True)
+    checkpoint = _read_checkpoint(torch, model_path)
+    state = checkpoint.get('params_ema', checkpoint.get('params', checkpoint)) if isinstance(checkpoint, dict) else checkpoint
+    try:
+        model.load_state_dict(state, strict=True)
+    except Exception as error:  # noqa: BLE001 - a key mismatch means the wrong weight file
+        raise RuntimeError(
+            f'The CodeFormer weights in {model_path} do not match the architecture from {source}: {error}. '
+            'Expected the v0.1.0 codeformer.pth (params_ema, 359 MB). Delete the file to redownload it, '
+            'or point ROOP_MODEL_DIR at the folder holding the official checkpoint.'
+        ) from error
     model.eval()
     return model
+
+
+def _read_checkpoint(torch: Any, model_path: str) -> Any:
+    """torch.load changed its default in 2.6; accept both plain and legacy pickle checkpoints."""
+    try:
+        return torch.load(model_path, map_location='cpu', weights_only=True)
+    except TypeError:  # older torch without the keyword
+        return torch.load(model_path, map_location='cpu')
+    except Exception as error:  # noqa: BLE001
+        if isinstance(error, (EOFError, zipfile.BadZipFile)):
+            raise RuntimeError(
+                f'{model_path} is a truncated download (torch.load hit {error!r}). Delete it and rerun the '
+                'cell, or copy the official codeformer.pth into that folder.'
+            ) from error
+        try:
+            loaded = torch.load(model_path, map_location='cpu', weights_only=False)
+        except Exception as nested:  # noqa: BLE001
+            raise RuntimeError(
+                f'{model_path} could not be read by torch.load: {nested!r}. Delete the file to redownload '
+                'it, or copy the official codeformer.pth into that folder.'
+            ) from nested
+        update_status(f'CodeFormer checkpoint needed weights_only=False ({error!r})', NAME)
+        return loaded
 
 
 def _load_gpen() -> Any:
@@ -170,16 +194,14 @@ def pre_check() -> bool:
         update_status('ROOP_FACE_ENHANCER must be gfpgan, codeformer, or gpen.', NAME)
         return False
     if selected == 'codeformer':
-        _add_codeformer_to_path()
         try:
-            from basicsr.archs.codeformer_arch import CodeFormer  # noqa: F401
-        except ImportError as error:
-            update_status(f'CodeFormer cannot be imported ({error!r}). Clone the official repository and set '
-                          f'ROOP_CODEFORMER_ROOT (currently {_codeformer_root() or "unset"}). Its upstream '
-                          'license permits non-commercial use only.', NAME)
+            _, source = load_codeformer_class()
+        except Exception as error:  # noqa: BLE001 - surfaced below and by core.start()
+            update_status(str(error), NAME)
             diagnostics.warn(f'{NAME}: CodeFormer import failed: {error!r}')
             return False
-        update_status('CodeFormer is selected. Its upstream license limits use to non-commercial purposes.', NAME)
+        update_status(f'CodeFormer is ready via {source}. Its upstream license limits use to '
+                      'non-commercial purposes.', NAME)
     elif selected == 'gpen':
         try:
             import modelscope  # noqa: F401

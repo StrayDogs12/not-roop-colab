@@ -1,11 +1,13 @@
 from typing import Any, List, Callable
 import cv2
 import insightface
+import numpy as np
 import os
 import threading
 
 import roop.globals
 import roop.processors.frame.core
+from roop import diagnostics
 from roop.core import update_status
 from roop.face_analyser import get_one_face, get_many_faces
 from roop.typing import Face, Frame
@@ -52,6 +54,11 @@ def pre_check() -> bool:
 
 
 def pre_start() -> bool:
+    if _enabled('ROOP_FACE_CONTOUR_MASK'):
+        diagnostics.warn(f'{NAME}: face contour mask enabled (feather '
+                         f'{os.environ.get("ROOP_FACE_CONTOUR_FEATHER", "0.02")}).')
+    if _enabled('ROOP_OCCLUSION_MASK'):
+        diagnostics.warn(f'{NAME}: occlusion mask enabled (MediaPipe hands + torchvision Mask R-CNN).')
     if not _enabled('ROOP_I_HAVE_CONSENT'):
         update_status('For consent-based use only. Set ROOP_I_HAVE_CONSENT=1 after confirming you have permission to use every identifiable person\'s likeness.', NAME)
         return False
@@ -77,14 +84,25 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
 
 
 def process_frame(source_face: Face, temp_frame: Frame) -> Frame:
+    diagnostics.note(NAME, 'frames_read')
+    if source_face is None:
+        diagnostics.warn(f'{NAME}: the source face was lost during processing; frames are returned unchanged.')
+        diagnostics.note(NAME, 'frames_unchanged')
+        return temp_frame
     if roop.globals.many_faces:
         target_faces = get_many_faces(temp_frame) or []
     else:
         target_face = get_one_face(temp_frame)
         target_faces = [target_face] if target_face else []
     if not target_faces:
+        diagnostics.note(NAME, 'frames_unchanged')
+        if not diagnostics.snapshot().get(NAME, {}).get('frames_with_face'):
+            diagnostics.warn(f'{NAME}: no face detected in the first frames. Animated, painted or very '
+                             'small faces are not detected by insightface, and those frames stay untouched.')
         return temp_frame
 
+    diagnostics.note(NAME, 'frames_with_face')
+    diagnostics.note(NAME, 'faces_processed', len(target_faces))
     original_frame = temp_frame.copy()
     result = original_frame.copy()
     for target_face in target_faces:
@@ -96,11 +114,17 @@ def process_frame(source_face: Face, temp_frame: Frame) -> Frame:
         feather_ratio = float(os.environ.get('ROOP_FACE_CONTOUR_FEATHER', '0.02'))
         face_alpha = get_face_contour_alpha(original_frame, target_faces, feather_ratio)
         result = composite_with_face_contour(original_frame, result, face_alpha)
+        diagnostics.note(NAME, 'frames_masked')
 
     # Keep foreground occluders as a separate, final preservation pass.
     if _enabled('ROOP_OCCLUSION_MASK'):
         alpha = get_occlusion_alpha(original_frame, target_faces)
         result = composite_preserving_occlusions(original_frame, result, alpha)
+        diagnostics.note(NAME, 'frames_masked')
+    if result.shape != temp_frame.shape or np.array_equal(result, temp_frame):
+        diagnostics.note(NAME, 'frames_unchanged')
+    else:
+        diagnostics.note(NAME, 'frames_changed')
     return result
 
 
@@ -108,6 +132,9 @@ def process_frames(source_path: str, temp_frame_paths: List[str], update: Callab
     source_face = get_one_face(cv2.imread(source_path))
     for temp_frame_path in temp_frame_paths:
         temp_frame = cv2.imread(temp_frame_path)
+        if temp_frame is None:
+            diagnostics.warn(f'{NAME}: could not decode {temp_frame_path}; the frame was left untouched.')
+            continue
         result = process_frame(source_face, temp_frame)
         cv2.imwrite(temp_frame_path, result)
         if update:
@@ -117,6 +144,8 @@ def process_frames(source_path: str, temp_frame_paths: List[str], update: Callab
 def process_image(source_path: str, target_path: str, output_path: str) -> None:
     source_face = get_one_face(cv2.imread(source_path))
     target_frame = cv2.imread(target_path)
+    if target_frame is None:
+        raise RuntimeError(f'{NAME}: could not decode {target_path}; nothing was swapped.')
     result = process_frame(source_face, target_frame)
     cv2.imwrite(output_path, result)
 

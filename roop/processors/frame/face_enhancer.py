@@ -1,5 +1,6 @@
 from typing import Any, List, Callable
 import os
+import sys
 import threading
 
 import cv2
@@ -7,6 +8,7 @@ import numpy as np
 
 import roop.globals
 import roop.processors.frame.core
+from roop import diagnostics
 from roop.core import update_status
 from roop.face_analyser import get_many_faces
 from roop.typing import Frame, Face
@@ -30,6 +32,36 @@ def _model_path(filename: str) -> str:
     return os.path.join(directory, filename)
 
 
+def _ensure_weight(filename: str, url: str) -> str:
+    """Return the local weight path, downloading it when missing, and prove it landed."""
+    path = _model_path(filename)
+    if not os.path.isfile(path):
+        conditional_download(os.path.dirname(path), [url])
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise RuntimeError(
+            f'{filename} is missing from {os.path.dirname(path)}. Download it manually or check the '
+            f'connection to {url}'
+        )
+    return path
+
+
+def _codeformer_root() -> str:
+    return os.environ.get('ROOP_CODEFORMER_ROOT', '/content/CodeFormer').strip()
+
+
+def _add_codeformer_to_path() -> None:
+    """Make the cloned CodeFormer repository importable.
+
+    The pip BasicSR build does not ship codeformer_arch, so the architecture only resolves when
+    the official CodeFormer checkout is on sys.path (the Colab notebook clones it to
+    /content/CodeFormer and exports PYTHONPATH). Doing the insert here keeps the run working even
+    when PYTHONPATH was set after the process started.
+    """
+    root = _codeformer_root()
+    if root and os.path.isdir(root) and root not in sys.path:
+        sys.path.insert(0, root)
+
+
 def _device_for_torch(torch: Any) -> Any:
     if 'CUDAExecutionProvider' in roop.globals.execution_providers and torch.cuda.is_available():
         return torch.device('cuda')
@@ -43,33 +75,32 @@ def _load_gfpgan() -> Any:
         from gfpgan.utils import GFPGANer
     except ImportError as error:
         raise RuntimeError(
-            'GFPGAN is selected but its package is unavailable. Install the repository requirements '
-            'or select CodeFormer/GPEN if their dependencies are configured.'
+            f'GFPGAN is selected but importing gfpgan.utils failed: {error!r}. Install the repository '
+            'requirements or select CodeFormer/GPEN if their dependencies are configured.'
         ) from error
-    model_path = _model_path('GFPGANv1.4.pth')
-    if not os.path.isfile(model_path):
-        conditional_download(os.path.dirname(model_path), [
-            'https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth'
-        ])
+    model_path = _ensure_weight('GFPGANv1.4.pth',
+                                'https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth')
+    update_status(f'GFPGAN weights {model_path} ({os.path.getsize(model_path)} bytes)', NAME)
     return GFPGANer(model_path=model_path, upscale=1, device=get_device())
 
 
 def _load_codeformer() -> Any:
     global CODEFORMER_DEVICE
+    _add_codeformer_to_path()
     try:
         import torch
         from basicsr.archs.codeformer_arch import CodeFormer
     except ImportError as error:
         raise RuntimeError(
-            'CodeFormer is optional. Install the official sczhou/CodeFormer project and its requirements; '
-            'use is restricted to non-commercial purposes by its upstream license.'
+            f'CodeFormer is selected but importing it failed: {error!r}. Clone the official repository '
+            f'and point ROOP_CODEFORMER_ROOT at it (currently {_codeformer_root() or "unset"}); the pip '
+            'BasicSR build has no codeformer_arch. Use is restricted to non-commercial purposes by the '
+            'upstream license.'
         ) from error
 
-    model_path = _model_path('codeformer.pth')
-    if not os.path.isfile(model_path):
-        conditional_download(os.path.dirname(model_path), [
-            'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth'
-        ])
+    model_path = _ensure_weight('codeformer.pth',
+                                'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth')
+    update_status(f'CodeFormer weights {model_path} ({os.path.getsize(model_path)} bytes)', NAME)
     CODEFORMER_DEVICE = _device_for_torch(torch)
     model = CodeFormer(
         dim_embd=512,
@@ -139,17 +170,23 @@ def pre_check() -> bool:
         update_status('ROOP_FACE_ENHANCER must be gfpgan, codeformer, or gpen.', NAME)
         return False
     if selected == 'codeformer':
+        _add_codeformer_to_path()
         try:
             from basicsr.archs.codeformer_arch import CodeFormer  # noqa: F401
-        except ImportError:
-            update_status('Install the official CodeFormer code first. Its upstream license permits non-commercial use only.', NAME)
+        except ImportError as error:
+            update_status(f'CodeFormer cannot be imported ({error!r}). Clone the official repository and set '
+                          f'ROOP_CODEFORMER_ROOT (currently {_codeformer_root() or "unset"}). Its upstream '
+                          'license permits non-commercial use only.', NAME)
+            diagnostics.warn(f'{NAME}: CodeFormer import failed: {error!r}')
             return False
         update_status('CodeFormer is selected. Its upstream license limits use to non-commercial purposes.', NAME)
     elif selected == 'gpen':
         try:
             import modelscope  # noqa: F401
-        except ImportError:
-            update_status('Install ModelScope before selecting GPEN. On Python 3.13, if CV pipeline dependencies are missing, use Python 3.12 or select GFPGAN.', NAME)
+        except ImportError as error:
+            update_status(f'Install ModelScope before selecting GPEN ({error!r}). On Python 3.13, if CV '
+                          'pipeline dependencies are missing, use Python 3.12 or select GFPGAN.', NAME)
+            diagnostics.warn(f'{NAME}: ModelScope import failed: {error!r}')
             return False
     return True
 
@@ -158,6 +195,20 @@ def pre_start() -> bool:
     if not is_image(roop.globals.target_path) and not is_video(roop.globals.target_path):
         update_status('Select an image or video for target path.', NAME)
         return False
+    # Build the enhancer now. Loading it lazily per frame hid the failure behind a stack trace in a
+    # worker thread, or worse behind a run that reported success while never enhancing anything.
+    try:
+        enhancer = get_face_enhancer()
+    except Exception as error:
+        update_status(f'Could not load the {_selected_model()} enhancer: {error}', NAME)
+        diagnostics.warn(f'{NAME}: enhancer load failed: {error}')
+        clear_face_enhancer()
+        return False
+    if enhancer is None:
+        update_status('The selected face enhancer returned no model instance.', NAME)
+        diagnostics.warn(f'{NAME}: the enhancer returned no model instance.')
+        return False
+    update_status(f'Face enhancer ready: {_selected_model()}', NAME)
     return True
 
 
@@ -212,33 +263,59 @@ def enhance_face(target_face: Face, temp_frame: Frame) -> Frame:
     end_x = min(temp_frame.shape[1], end_x + padding_x)
     end_y = min(temp_frame.shape[0], end_y + padding_y)
     temp_face = temp_frame[start_y:end_y, start_x:end_x]
-    if temp_face.size:
-        with THREAD_SEMAPHORE:
-            enhancer = get_face_enhancer()
-            selected = _selected_model()
-            if selected == 'gfpgan':
-                _, _, restored = enhancer.enhance(temp_face, paste_back=True)
-            elif selected == 'codeformer':
-                restored = _enhance_codeformer(temp_face, enhancer)
-            else:
-                restored = _enhance_gpen(temp_face, enhancer)
-        if restored.shape[:2] != temp_face.shape[:2]:
-            restored = cv2.resize(restored, (temp_face.shape[1], temp_face.shape[0]), interpolation=cv2.INTER_AREA if restored.shape[0] > temp_face.shape[0] else cv2.INTER_CUBIC)
-        temp_frame[start_y:end_y, start_x:end_x] = restored
+    if not temp_face.size:
+        return temp_frame
+    before = temp_face.copy()
+    with THREAD_SEMAPHORE:
+        enhancer = get_face_enhancer()
+        selected = _selected_model()
+        if selected == 'gfpgan':
+            _, _, restored = enhancer.enhance(temp_face, paste_back=True)
+        elif selected == 'codeformer':
+            restored = _enhance_codeformer(temp_face, enhancer)
+        else:
+            restored = _enhance_gpen(temp_face, enhancer)
+    if restored is None or not isinstance(restored, np.ndarray) or not restored.size:
+        raise RuntimeError(
+            f'{NAME}: the {selected} enhancer returned no image for a detected face. The enhancement step '
+            'did not run, so the result cannot be reported as successful.'
+        )
+    if restored.shape[:2] != temp_face.shape[:2]:
+        restored = cv2.resize(restored, (temp_face.shape[1], temp_face.shape[0]), interpolation=cv2.INTER_AREA if restored.shape[0] > temp_face.shape[0] else cv2.INTER_CUBIC)
+    diagnostics.note(NAME, 'faces_processed')
+    if np.array_equal(restored, before):
+        diagnostics.warn(f'{NAME}: the enhancer returned the crop unchanged at least once, so its own face '
+                         'detector found nothing inside the padded box.')
+        return temp_frame
+    temp_frame[start_y:end_y, start_x:end_x] = restored
     return temp_frame
 
 
 def process_frame(source_face: Face, reference_face: Face, temp_frame: Frame) -> Frame:
+    diagnostics.note(NAME, 'frames_read')
     many_faces = get_many_faces(temp_frame)
-    if many_faces:
-        for target_face in many_faces:
-            temp_frame = enhance_face(target_face, temp_frame)
+    if not many_faces:
+        diagnostics.note(NAME, 'frames_unchanged')
+        diagnostics.warn(f'{NAME}: no face detected in at least one frame, so the enhancer skipped it. '
+                         'Animated, painted or very small faces are usually undetectable.')
+        return temp_frame
+    diagnostics.note(NAME, 'frames_with_face')
+    before = temp_frame.copy()
+    for target_face in many_faces:
+        temp_frame = enhance_face(target_face, temp_frame)
+    if np.array_equal(temp_frame, before):
+        diagnostics.note(NAME, 'frames_unchanged')
+    else:
+        diagnostics.note(NAME, 'frames_changed')
     return temp_frame
 
 
 def process_frames(source_path: str, temp_frame_paths: List[str], update: Callable[[], None]) -> None:
     for temp_frame_path in temp_frame_paths:
         temp_frame = cv2.imread(temp_frame_path)
+        if temp_frame is None:
+            diagnostics.warn(f'{NAME}: could not decode {temp_frame_path}; the frame was left untouched.')
+            continue
         result = process_frame(None, None, temp_frame)
         cv2.imwrite(temp_frame_path, result)
         if update:
@@ -247,6 +324,8 @@ def process_frames(source_path: str, temp_frame_paths: List[str], update: Callab
 
 def process_image(source_path: str, target_path: str, output_path: str) -> None:
     target_frame = cv2.imread(target_path)
+    if target_frame is None:
+        raise RuntimeError(f'{NAME}: could not decode {target_path}; nothing was enhanced.')
     result = process_frame(None, None, target_frame)
     cv2.imwrite(output_path, result)
 

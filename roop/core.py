@@ -18,9 +18,10 @@ import tensorflow
 import roop.globals
 import roop.metadata
 import roop.ui as ui
+from roop import diagnostics
 # from roop.predictor import predict_image, predict_video
 from roop.processors.frame.core import get_frame_processors_modules
-from roop.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path
+from roop.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path, files_are_identical, get_temp_directory_path
 
 warnings.filterwarnings('ignore', category=FutureWarning, module='insightface')
 warnings.filterwarnings('ignore', category=UserWarning, module='torchvision')
@@ -128,9 +129,38 @@ def update_status(message: str, scope: str = 'ROOP.CORE') -> None:
         ui.update_status(message)
 
 
+SUMMARY_PRINTED = False
+
+
+def print_summary() -> None:
+    """Echo the per-processor counters once, so the log proves what really happened."""
+    global SUMMARY_PRINTED
+    for line in diagnostics.summary():
+        update_status(line, 'ROOP.SUMMARY')
+    for line in diagnostics.messages():
+        update_status(line, 'ROOP.WARN')
+    SUMMARY_PRINTED = True
+
+
+def fail(message: str) -> None:
+    """Stop a headless run with a non-zero exit code instead of returning quietly.
+
+    Returning used to leave run.py at exit status 0, which let the Colab notebook print
+    'output saved' even when no frame had been touched. A failure is now always a failure.
+    """
+    update_status(message)
+    diagnostics.warn(message)
+    if not SUMMARY_PRINTED:
+        print_summary()
+    if roop.globals.headless:
+        sys.exit(1)
+
+
 def start() -> None:
     for frame_processor in get_frame_processors_modules(roop.globals.frame_processors):
         if not frame_processor.pre_start():
+            fail(f'Frame processor {frame_processor.NAME} refused to start, so nothing was processed. '
+                 'Read the messages above for the reason.')
             return
     # process image to image
     if has_image_extension(roop.globals.target_path):
@@ -142,11 +172,16 @@ def start() -> None:
             update_status('Progressing...', frame_processor.NAME)
             frame_processor.process_image(roop.globals.source_path, roop.globals.output_path, roop.globals.output_path)
             frame_processor.post_process()
+        print_summary()
         # validate image
-        if is_image(roop.globals.target_path):
-            update_status('Processing to image succeed!')
-        else:
-            update_status('Processing to image failed!')
+        if not is_image(roop.globals.output_path):
+            fail(f'No image was written to {roop.globals.output_path}.')
+            return
+        if not diagnostics.changed_anything():
+            fail('No processor changed the image: no matching face was detected, so the output is '
+                 'still the untouched target.')
+            return
+        update_status('Processing to image succeed!')
         return
     # process image to videos
     # if predict_video(roop.globals.target_path):
@@ -157,10 +192,13 @@ def start() -> None:
     if roop.globals.keep_fps:
         fps = detect_fps(roop.globals.target_path)
         update_status(f'Extracting frames with {fps} FPS...')
-        extract_frames(roop.globals.target_path, fps)
+        frames_extracted = extract_frames(roop.globals.target_path, fps)
     else:
         update_status('Extracting frames with 30 FPS...')
-        extract_frames(roop.globals.target_path)
+        frames_extracted = extract_frames(roop.globals.target_path)
+    if not frames_extracted:
+        fail('ffmpeg could not extract frames from the target. See the [ROOP.FFMPEG] message above.')
+        return
     # process frame
     temp_frame_paths = get_temp_frame_paths(roop.globals.target_path)
     if temp_frame_paths:
@@ -169,16 +207,21 @@ def start() -> None:
             frame_processor.process_video(roop.globals.source_path, temp_frame_paths)
             frame_processor.post_process()
     else:
-        update_status('Frames not found...')
+        fail(f'No frames were found in {get_temp_directory_path(roop.globals.target_path)}, '
+             'so there was nothing to process.')
         return
     # create video
+    update_status(f'Encoding with {roop.globals.output_video_encoder}...')
     if roop.globals.keep_fps:
         fps = detect_fps(roop.globals.target_path)
         update_status(f'Creating video with {fps} FPS...')
-        create_video(roop.globals.target_path, fps)
+        video_created = create_video(roop.globals.target_path, fps)
     else:
         update_status('Creating video with 30 FPS...')
-        create_video(roop.globals.target_path)
+        video_created = create_video(roop.globals.target_path)
+    if not video_created:
+        fail('ffmpeg could not encode the video. Choose VideoEncoder=libx264 when an NVENC encoder fails.')
+        return
     # handle audio
     if roop.globals.skip_audio:
         move_temp(roop.globals.target_path, roop.globals.output_path)
@@ -189,14 +232,26 @@ def start() -> None:
         else:
             update_status('Restoring audio might cause issues as fps are not kept...')
         restore_audio(roop.globals.target_path, roop.globals.output_path)
+    print_summary()
     # clean temp
     update_status('Cleaning temporary resources...')
     clean_temp(roop.globals.target_path)
     # validate video
-    if is_video(roop.globals.target_path):
-        update_status('Processing to video succeed!')
-    else:
-        update_status('Processing to video failed!')
+    if not is_video(roop.globals.output_path):
+        fail(f'No playable video was written to {roop.globals.output_path}.')
+        return
+    if roop.globals.output_video_fallback_reason:
+        update_status(f'Encoded with {roop.globals.output_video_encoder} because '
+                      f'{roop.globals.output_video_fallback_reason}.', 'ROOP.SUMMARY')
+    if files_are_identical(roop.globals.output_path, roop.globals.target_path):
+        fail('The output video is byte-identical to the target: no frame was swapped or enhanced.')
+        return
+    if not diagnostics.changed_anything():
+        fail(f'No face was processed in {diagnostics.read_frames()} frames, so the video only repeats '
+             'the target. Check that the target contains a detectable photographic face (animated or '
+             'very small faces are skipped), or add --many-faces when several people appear.')
+        return
+    update_status('Processing to video succeed!')
 
 
 def destroy() -> None:
@@ -208,14 +263,32 @@ def destroy() -> None:
 
 def run() -> None:
     parse_args()
+    diagnostics.reset()
+    update_status(f'Frame processors: {" ".join(roop.globals.frame_processors)} | encoder: '
+                  f'{roop.globals.output_video_encoder} | providers: '
+                  f'{", ".join(roop.globals.execution_providers) or "none (cpu)"}', 'ROOP.SETUP')
     if not pre_check():
+        fail('Pre-check failed: a supported Python or ffmpeg was not found. Nothing was processed.')
         return
-    for frame_processor in get_frame_processors_modules(roop.globals.frame_processors):
+    try:
+        frame_processors = get_frame_processors_modules(roop.globals.frame_processors)
+    except Exception as error:
+        fail(f'A frame processor could not be imported: {error}')
+        return
+    for frame_processor in frame_processors:
         if not frame_processor.pre_check():
+            fail(f'Frame processor {frame_processor.NAME} is not usable, so nothing was processed. '
+                 'Read the messages above for the missing dependency.')
             return
     limit_resources()
     if roop.globals.headless:
-        start()
+        try:
+            start()
+        except SystemExit:
+            raise
+        except Exception as error:
+            fail(f'Processing stopped with an unexpected error: {error!r}')
+            return
     else:
         window = ui.init(start, destroy)
         window.mainloop()

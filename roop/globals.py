@@ -20,3 +20,5 @@ max_memory: Optional[int] = None
 execution_providers: List[str] = []
 execution_threads: Optional[int] = None
 log_level: str = 'error'
+output_video_fallback_reason: Optional[str] = None
+

@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import mimetypes
 import os
 import platform
@@ -11,6 +12,10 @@ from typing import List, Optional
 from tqdm import tqdm
 
 import roop.globals
+
+NVENC_ENCODERS = ['h264_nvenc', 'hevc_nvenc']
+FALLBACK_ENCODER = 'libx264'
+_ENCODER_CACHE: dict = {}
 
 TEMP_DIRECTORY = 'temp'
 TEMP_VIDEO_FILE = 'temp.mp4'
@@ -26,9 +31,45 @@ def run_ffmpeg(args: List[str]) -> bool:
     try:
         subprocess.check_output(commands, stderr=subprocess.STDOUT)
         return True
+    except FileNotFoundError:
+        print('[ROOP.FFMPEG] ffmpeg executable was not found. Install ffmpeg before processing.')
+        return False
+    except subprocess.CalledProcessError as error:
+        # Silently returning False hid every encoder failure, so a broken run still looked fine
+        # to the caller. Surface ffmpeg's own error text (it is captured by check_output).
+        detail = (error.output or b'').decode('utf-8', 'replace').strip()
+        print(f'[ROOP.FFMPEG] ffmpeg exited with code {error.returncode} for: {summarize_ffmpeg_args(args)}')
+        if detail:
+            print('[ROOP.FFMPEG] ' + detail[-1500:])
+        return False
+    except Exception as error:
+        print(f'[ROOP.FFMPEG] ffmpeg failed for: {summarize_ffmpeg_args(args)} ({error!r})')
+        return False
+
+
+def summarize_ffmpeg_args(args: List[str]) -> str:
+    return ' '.join(args[:6]) + (' ...' if len(args) > 6 else '')
+
+
+def video_encoder_available(encoder: str) -> bool:
+    """Check once whether this ffmpeg build and driver can actually use `encoder`.
+
+    Colab's T4 runtime usually has no working NVENC, and ffmpeg only reports it after a
+    full frame-by-frame encode attempt, so probing the encoder list here avoids wasting a run.
+    """
+    if encoder in _ENCODER_CACHE:
+        return _ENCODER_CACHE[encoder]
+    available = False
+    try:
+        listing = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, check=True)
+        names = [line.split()[1] for line in listing.stdout.decode('utf-8', 'replace').splitlines()
+                 if len(line.split()) >= 2 and line.strip().startswith('V')]
+        available = encoder in names
     except Exception:
-        pass
-    return False
+        available = False
+    _ENCODER_CACHE[encoder] = available
+    return available
 
 
 def detect_fps(target_path: str) -> float:
@@ -48,17 +89,40 @@ def extract_frames(target_path: str, fps: float = 30) -> bool:
     return run_ffmpeg(['-hwaccel', 'auto', '-i', target_path, '-q:v', str(temp_frame_quality), '-pix_fmt', 'rgb24', '-vf', 'fps=' + str(fps), os.path.join(temp_directory_path, '%04d.' + roop.globals.temp_frame_format)])
 
 
+def video_encode_commands(temp_directory_path: str, temp_output_path: str, fps: float, encoder: str) -> List[str]:
+    quality = (roop.globals.output_video_quality or 35) + 1
+    quality = quality * 51 // 100
+    commands = ['-hwaccel', 'auto', '-r', str(fps), '-i',
+                os.path.join(temp_directory_path, '%04d.' + roop.globals.temp_frame_format),
+                '-c:v', encoder]
+    if encoder in ('libx264', 'libx265', 'libvpx'):
+        commands.extend(['-crf', str(quality)])
+    if encoder in NVENC_ENCODERS:
+        commands.extend(['-cq', str(quality)])
+    commands.extend(['-pix_fmt', 'yuv420p', '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1', '-y', temp_output_path])
+    return commands
+
+
 def create_video(target_path: str, fps: float = 30) -> bool:
     temp_output_path = get_temp_output_path(target_path)
     temp_directory_path = get_temp_directory_path(target_path)
-    output_video_quality = (roop.globals.output_video_quality + 1) * 51 // 100
-    commands = ['-hwaccel', 'auto', '-r', str(fps), '-i', os.path.join(temp_directory_path, '%04d.' + roop.globals.temp_frame_format), '-c:v', roop.globals.output_video_encoder]
-    if roop.globals.output_video_encoder in ['libx264', 'libx265', 'libvpx']:
-        commands.extend(['-crf', str(output_video_quality)])
-    if roop.globals.output_video_encoder in ['h264_nvenc', 'hevc_nvenc']:
-        commands.extend(['-cq', str(output_video_quality)])
-    commands.extend(['-pix_fmt', 'yuv420p', '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1', '-y', temp_output_path])
-    return run_ffmpeg(commands)
+    requested_encoder = roop.globals.output_video_encoder
+    encoder = requested_encoder
+    if encoder in NVENC_ENCODERS and not video_encoder_available(encoder):
+        print(f'[ROOP.FFMPEG] {encoder} is not usable in this runtime; encoding with {FALLBACK_ENCODER} instead.')
+        encoder = FALLBACK_ENCODER
+        roop.globals.output_video_encoder = encoder
+        roop.globals.output_video_fallback_reason = f'{requested_encoder} unavailable'
+    done = run_ffmpeg(video_encode_commands(temp_directory_path, temp_output_path, fps, encoder))
+    if not done and encoder in NVENC_ENCODERS:
+        print(f'[ROOP.FFMPEG] {encoder} failed to encode; retrying once with {FALLBACK_ENCODER}.')
+        roop.globals.output_video_encoder = FALLBACK_ENCODER
+        roop.globals.output_video_fallback_reason = f'{encoder} failed'
+        done = run_ffmpeg(video_encode_commands(temp_directory_path, temp_output_path, fps, FALLBACK_ENCODER))
+    if done and (not os.path.isfile(temp_output_path) or os.path.getsize(temp_output_path) == 0):
+        print('[ROOP.FFMPEG] ffmpeg reported success but the temporary video is missing or empty.')
+        return False
+    return done
 
 
 def restore_audio(target_path: str, output_path: str) -> None:
@@ -126,6 +190,27 @@ def is_image(image_path: str) -> bool:
     return False
 
 
+def file_digest(path: str) -> str:
+    digest = hashlib.md5()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def files_are_identical(first_path: str, second_path: str) -> bool:
+    """True when two files have the same size and the same content.
+
+    Used to catch the specific failure where the pipeline produces an output that is a plain
+    copy of the target, which means no processor changed a single frame.
+    """
+    if not (os.path.isfile(first_path) and os.path.isfile(second_path)):
+        return False
+    if os.path.getsize(first_path) != os.path.getsize(second_path):
+        return False
+    return file_digest(first_path) == file_digest(second_path)
+
+
 def is_video(video_path: str) -> bool:
     if video_path and os.path.isfile(video_path):
         mimetype, _ = mimetypes.guess_type(video_path)
@@ -138,11 +223,22 @@ def conditional_download(download_directory_path: str, urls: List[str]) -> None:
         os.makedirs(download_directory_path)
     for url in urls:
         download_file_path = os.path.join(download_directory_path, os.path.basename(url))
+        if os.path.isfile(download_file_path) and os.path.getsize(download_file_path) == 0:
+            print(f'[ROOP.DOWNLOAD] {download_file_path} is an empty leftover from an interrupted run; '
+                  'downloading again.')
+            os.remove(download_file_path)
         if not os.path.exists(download_file_path):
-            request = urllib.request.urlopen(url)  # type: ignore[attr-defined]
-            total = int(request.headers.get('Content-Length', 0))
-            with tqdm(total=total, desc='Downloading', unit='B', unit_scale=True, unit_divisor=1024) as progress:
-                urllib.request.urlretrieve(url, download_file_path, reporthook=lambda count, block_size, total_size: progress.update(block_size))  # type: ignore[attr-defined]
+            try:
+                request = urllib.request.urlopen(url)  # type: ignore[attr-defined]
+                total = int(request.headers.get('Content-Length', 0))
+                with tqdm(total=total, desc='Downloading', unit='B', unit_scale=True,
+                          unit_divisor=1024) as progress:
+                    urllib.request.urlretrieve(url, download_file_path, reporthook=lambda count, block_size, total_size: progress.update(block_size))  # type: ignore[attr-defined]
+            except Exception as error:
+                if os.path.isfile(download_file_path) and os.path.getsize(download_file_path) == 0:
+                    os.remove(download_file_path)
+                raise RuntimeError(f'Could not download {url} to {download_file_path} ({error!r}). Rerun the '
+                                   'setup cell, or place the weight file there manually.') from error
 
 
 def resolve_relative_path(path: str) -> str:

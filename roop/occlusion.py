@@ -4,7 +4,7 @@ This module is intentionally lazy: the optional vision models are imported and l
 only when ROOP_OCCLUSION_MASK=1 is set. It uses the MediaPipe Tasks HandLandmarker API
 for hand polygons and torchvision Mask R-CNN for non-person COCO objects.
 """
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import os
 import threading
 
@@ -15,6 +15,9 @@ _HANDS: Any = None
 _OBJECT_SEGMENTER: Any = None
 _TORCH_DEVICE: Any = None
 _MODEL_LOCK = threading.Lock()
+# A failure is remembered instead of retried per frame, otherwise every frame re-downloads the
+# MediaPipe bundles and the real reason disappears in progress bars.
+_MODEL_ERROR: Optional[BaseException] = None
 
 
 def check_dependencies() -> None:
@@ -36,41 +39,74 @@ def check_dependencies() -> None:
 
 
 def _load_models() -> Tuple[Any, Any, Any]:
-    global _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE
+    global _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE, _MODEL_ERROR
     with _MODEL_LOCK:
         if _HANDS is None or _OBJECT_SEGMENTER is None:
-            check_dependencies()
-            import mediapipe as mp
-            import torch
-            from roop.utilities import conditional_download, resolve_relative_path
-            from torchvision.models.detection import (
-                MaskRCNN_ResNet50_FPN_Weights,
-                maskrcnn_resnet50_fpn,
-            )
-            from roop.globals import execution_providers
+            if _MODEL_ERROR is not None:
+                raise RuntimeError(
+                    f"The occlusion mask was already unusable: {_MODEL_ERROR}. Fix the cause and restart "
+                    "the runtime; it is not retried for every frame."
+                ) from _MODEL_ERROR
+            try:
+                _build_models()
+            except BaseException as error:  # noqa: BLE001 - remembered and re-raised
+                _MODEL_ERROR = error
+                raise
+    return _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE
 
-            _TORCH_DEVICE = torch.device(
-                "cuda" if "CUDAExecutionProvider" in execution_providers and torch.cuda.is_available() else "cpu"
-            )
-            hand_model_path = resolve_relative_path('../checkpoints/hand_landmarker.task')
-            if not os.path.isfile(hand_model_path):
-                conditional_download(os.path.dirname(hand_model_path), [
-                    'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
-                ])
-            hand_options = mp.tasks.vision.HandLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=hand_model_path),
-                running_mode=mp.tasks.vision.RunningMode.IMAGE,
-                num_hands=4,
-                min_hand_detection_confidence=0.35,
-                min_hand_presence_confidence=0.35,
-            )
-            _HANDS = mp.tasks.vision.HandLandmarker.create_from_options(hand_options)
-            weights = MaskRCNN_ResNet50_FPN_Weights.DEFAULT
-            _OBJECT_SEGMENTER = maskrcnn_resnet50_fpn(
-                weights=weights,
-                box_score_thresh=0.35,
-            ).eval().to(_TORCH_DEVICE)
-        return _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE
+
+def warm_up() -> None:
+    """Load the optional models before processing so a missing asset fails the run, not frame 400."""
+    _load_models()
+
+
+def reset_cache() -> None:
+    global _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE, _MODEL_ERROR
+    with _MODEL_LOCK:
+        _HANDS = None
+        _OBJECT_SEGMENTER = None
+        _TORCH_DEVICE = None
+        _MODEL_ERROR = None
+
+
+def _build_models() -> None:
+    """Build the optional MediaPipe/torchvision models (globals are cached by _load_models)."""
+    global _HANDS, _OBJECT_SEGMENTER, _TORCH_DEVICE
+    check_dependencies()
+    import mediapipe as mp
+    import torch
+    from roop.utilities import conditional_download, looks_like_payload, resolve_relative_path
+    from torchvision.models.detection import (
+        MaskRCNN_ResNet50_FPN_Weights,
+        maskrcnn_resnet50_fpn,
+    )
+    from roop.globals import execution_providers
+
+    _TORCH_DEVICE = torch.device(
+        "cuda" if "CUDAExecutionProvider" in execution_providers and torch.cuda.is_available() else "cpu"
+    )
+    hand_model_path = resolve_relative_path('../checkpoints/hand_landmarker.task')
+    if not os.path.isfile(hand_model_path) or not looks_like_payload(hand_model_path):
+        if os.path.isfile(hand_model_path):
+            print(f"[ROOP.DOWNLOAD] {hand_model_path} is not a MediaPipe bundle; it is kept as "
+                  f"{hand_model_path}.invalid and downloaded again.")
+            os.replace(hand_model_path, hand_model_path + '.invalid')
+        conditional_download(os.path.dirname(hand_model_path), [
+            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
+        ])
+    hand_options = mp.tasks.vision.HandLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_path=hand_model_path),
+        running_mode=mp.tasks.vision.RunningMode.IMAGE,
+        num_hands=4,
+        min_hand_detection_confidence=0.35,
+        min_hand_presence_confidence=0.35,
+    )
+    _HANDS = mp.tasks.vision.HandLandmarker.create_from_options(hand_options)
+    weights = MaskRCNN_ResNet50_FPN_Weights.DEFAULT
+    _OBJECT_SEGMENTER = maskrcnn_resnet50_fpn(
+        weights=weights,
+        box_score_thresh=0.35,
+    ).eval().to(_TORCH_DEVICE)
 
 
 def _face_boxes(target_faces: Sequence[Any]) -> List[Tuple[float, float, float, float]]:

@@ -16,6 +16,17 @@ from roop.occlusion import check_dependencies, composite_preserving_occlusions, 
 from roop.face_contour import check_dependencies as check_face_contour_dependencies
 from roop.face_contour import composite_with_face_contour, get_face_contour_alpha
 
+# The optional mask models are loaded during pre_start when the matching flag is on. The warm-up helpers
+# are imported defensively so a checkout without them (or a stub in tests) still runs.
+try:  # pragma: no cover - import shim
+    from roop.face_contour import warm_up as warm_up_face_contour
+except ImportError:  # pragma: no cover
+    warm_up_face_contour = None
+try:  # pragma: no cover - import shim
+    from roop.occlusion import warm_up as warm_up_occlusion
+except ImportError:  # pragma: no cover
+    warm_up_occlusion = None
+
 FACE_SWAPPER = None
 THREAD_LOCK = threading.Lock()
 NAME = 'ROOP.FACE-SWAPPER'
@@ -60,6 +71,30 @@ def pre_check() -> bool:
     return True
 
 
+def _warm_up_optional_masks() -> bool:
+    """Load the optional mask models now, so a broken asset stops the run instead of frame 400.
+
+    Returning False matters: the run must not deliver a video that silently skipped a mask the user
+    asked for, and retrying per frame would re-download megabytes until the process gives up.
+    """
+    masks = (
+        ('ROOP_FACE_CONTOUR_MASK', 'face contour mask', globals().get('warm_up_face_contour')),
+        ('ROOP_OCCLUSION_MASK', 'occlusion mask', globals().get('warm_up_occlusion')),
+    )
+    for flag, label, warm_up in masks:
+        if not _enabled(flag) or warm_up is None:
+            continue
+        try:
+            warm_up()
+        except Exception as error:  # noqa: BLE001 - reported, then the run is refused
+            update_status(f'{label} could not be prepared: {error}', NAME)
+            diagnostics.warn(f'{NAME}: {label} could not be prepared, so the run is refused instead of '
+                             f'producing output without it: {error}')
+            return False
+        diagnostics.warn(f'{NAME}: {label} models loaded.')
+    return True
+
+
 def pre_start() -> bool:
     if _enabled('ROOP_FACE_CONTOUR_MASK'):
         diagnostics.warn(f'{NAME}: face contour mask enabled (feather '
@@ -77,6 +112,8 @@ def pre_start() -> bool:
         return False
     if not is_image(roop.globals.target_path) and not is_video(roop.globals.target_path):
         update_status('Select an image or video for target path.', NAME)
+        return False
+    if not _warm_up_optional_masks():
         return False
     return True
 

@@ -62,9 +62,13 @@ route is used instead. The loader also creates the missing `basicsr/version.py` 
 writable, and `roop.core` logs which route was taken (`CodeFormer architecture loaded (file load from ...)`).
 
 Weights are looked up in `<checkout>/models` first (the folder `wise.py` downloads into), then in the
-older `roop/models` location, and only then downloaded. Downloaded weights are written as
-`<name>.part` and renamed only after the size matches `Content-Length` and the file starts with a PyTorch
-container header, so an interrupted transfer or an HTML error page can no longer be loaded as a model.
+older `roop/models` location, and only then downloaded. Downloaded files are written as `<name>.part` and
+renamed only after the size matches `Content-Length` and the header matches **the format the extension
+promises** (`roop.utilities.looks_like_payload`): a `.pth`/`.pt` must be a zip or legacy pickle container,
+a `.task`/`.tflite` a zip or `TFL3` bundle, a `.zip` a real archive, and anything that starts with an
+HTML/XML/JSON error page is refused. An interrupted transfer or an error page can therefore no longer be
+loaded as a model, while a valid MediaPipe bundle is not thrown away for lacking a PyTorch header. A file
+already on disk that turns out to be an error page is moved to `<name>.invalid` and fetched again.
 Set `ROOP_MODEL_DIR` to use another folder. The known weights and their URLs live in
 `roop.utilities.WEIGHT_URLS`:
 
@@ -75,6 +79,30 @@ Set `ROOP_MODEL_DIR` to use another folder. The known weights and their URLs liv
 
 `wise.py` downloads `codeformer.pth` only when `ROOP_FETCH_CODEFORMER=1` (notebook cell 1:
 "预下载CodeFormer"); otherwise cell 3 fetches it before the run starts.
+
+### Loading a CodeFormer checkpoint on torch 2.6+
+
+`torch.load` defaults to `weights_only=True` from torch 2.6, which refuses the metadata entries that the
+official `codeformer.pth` ships next to the weights (an `UnpicklingError`, for example about a key such as
+`label_txt`). `roop/processors/frame/face_enhancer.py` therefore tries three routes and logs each refusal:
+
+1. a strict load;
+2. a strict load after allowlisting the globals a CodeFormer release references
+   (`numpy..._reconstruct`, `numpy.ndarray`, `argparse.Namespace`, `codecs.encode`), so the restriction
+   stays in place;
+3. `weights_only=False`, which can execute code inside the pickle. It prints the file's sha256 prefix so
+   you can confirm which file was read, and it is skipped entirely when `ROOP_ALLOW_UNSAFE_LOAD=0`.
+
+Non-tensor entries (`label_txt`, `config`, ...) are ignored when the state dict is selected; `params_ema`
+is preferred, then `params`.
+
+### Optional mask models
+
+`EnableFaceContourMask` and `EnableOcclusionMask` need `face_landmarker.task` / `hand_landmarker.task`
+plus a torchvision Mask R-CNN weight. Those MediaPipe assets live in `<checkout>/checkpoints` and are
+**zip/flatbuffer bundles, not PyTorch weights**. They are now loaded during `pre_start`: if an asset or a
+dependency cannot be prepared, the run stops before the first frame and says why, instead of retrying the
+download on every frame and then producing a video that silently skipped the mask you asked for.
 
 ### Checking whether a run really changed anything
 

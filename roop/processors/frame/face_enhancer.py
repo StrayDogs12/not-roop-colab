@@ -22,6 +22,18 @@ THREAD_SEMAPHORE = threading.Semaphore()
 THREAD_LOCK = threading.Lock()
 NAME = 'ROOP.FACE-ENHANCER'
 CODEFORMER_DEVICE = None
+# Non-tensor helpers a CodeFormer release file references; only these get allowlisted before the
+# weights_only=False fallback is considered.
+CODEFORMER_SAFE_GLOBALS = (
+    # numpy 2 moved the internals behind numpy._core; both spellings are tried and unused ones skipped.
+    ('numpy._core.multiarray', '_reconstruct'),
+    ('numpy.core.multiarray', '_reconstruct'),
+    ('numpy._core.numeric', '_frombuffer'),
+    ('numpy.core.numeric', '_frombuffer'),
+    ('numpy', 'ndarray'),
+    ('argparse', 'Namespace'),
+    ('codecs', 'encode'),
+)
 
 
 def _selected_model() -> str:
@@ -104,7 +116,7 @@ def _load_codeformer() -> Any:
         connect_list=['32', '64', '128', '256'],
     ).to(CODEFORMER_DEVICE)
     checkpoint = _read_checkpoint(torch, model_path)
-    state = checkpoint.get('params_ema', checkpoint.get('params', checkpoint)) if isinstance(checkpoint, dict) else checkpoint
+    state = _select_state_dict(checkpoint, model_path)
     try:
         model.load_state_dict(state, strict=True)
     except Exception as error:  # noqa: BLE001 - a key mismatch means the wrong weight file
@@ -117,27 +129,118 @@ def _load_codeformer() -> Any:
     return model
 
 
-def _read_checkpoint(torch: Any, model_path: str) -> Any:
-    """torch.load changed its default in 2.6; accept both plain and legacy pickle checkpoints."""
+def _short_sha256(path: str) -> str:
+    """Fingerprint a weight so a pickle fallback can be attributed to a known file."""
+    import hashlib
+    digest = hashlib.sha256()
     try:
-        return torch.load(model_path, map_location='cpu', weights_only=True)
-    except TypeError:  # older torch without the keyword
-        return torch.load(model_path, map_location='cpu')
-    except Exception as error:  # noqa: BLE001
-        if isinstance(error, (EOFError, zipfile.BadZipFile)):
-            raise RuntimeError(
-                f'{model_path} is a truncated download (torch.load hit {error!r}). Delete it and rerun the '
-                'cell, or copy the official codeformer.pth into that folder.'
-            ) from error
+        with open(path, 'rb') as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b''):
+                digest.update(block)
+    except OSError:
+        return 'unreadable'
+    return digest.hexdigest()[:16]
+
+
+def _add_codeformer_safe_globals(torch: Any) -> List[str]:
+    """Allowlist the non-tensor globals a CodeFormer checkpoint carries, for a strict load.
+
+    The official release ships plain metadata (for example the key 'label_txt') next to the weights,
+    which torch>=2.6 rejects under weights_only=True. Allowing a handful of numpy/argparse helpers is
+    still far narrower than disabling the restriction.
+    """
+    import importlib
+
+    serialization = getattr(torch, 'serialization', None)
+    adder = getattr(serialization, 'add_safe_globals', None)
+    if adder is None:
+        return []
+    added: List[str] = []
+    for module_name, attribute in CODEFORMER_SAFE_GLOBALS:
         try:
-            loaded = torch.load(model_path, map_location='cpu', weights_only=False)
-        except Exception as nested:  # noqa: BLE001
+            value = getattr(importlib.import_module(module_name), attribute)
+        except Exception:  # noqa: BLE001 - the package simply is not installed
+            continue
+        try:
+            adder([value])
+        except Exception:  # noqa: BLE001 - older torch signature or a frozen allowlist
+            continue
+        added.append(f'{module_name}.{attribute}')
+    return added
+
+
+def _read_checkpoint(torch: Any, model_path: str) -> Any:
+    """Read a CodeFormer checkpoint on any torch version, without hiding a failed load.
+
+    torch 2.6+ defaults to weights_only=True and refuses the metadata entries in codeformer.pth
+    (UnpicklingError, e.g. "Weights key 'label_txt' not allowed."). The attempts go from the strictest
+    to the widest, and each refusal is logged: strict load, strict load with the CodeFormer globals
+    allowlisted, then a full pickle load that only runs when ROOP_ALLOW_UNSAFE_LOAD is not 0 and prints
+    the file fingerprint, because a pickle can execute code.
+    """
+    strict_error: Any = None
+    for attempt in range(3):
+        try:
+            if attempt < 2:
+                if attempt == 1:
+                    added = _add_codeformer_safe_globals(torch)
+                    update_status('Retrying the CodeFormer checkpoint with allowlisted globals: '
+                                  f"{', '.join(added) if added else 'nothing could be allowlisted'}", NAME)
+                loaded = torch.load(model_path, map_location='cpu', weights_only=True)
+            else:
+                if os.environ.get('ROOP_ALLOW_UNSAFE_LOAD', '1').strip() == '0':
+                    raise RuntimeError(
+                        'ROOP_ALLOW_UNSAFE_LOAD=0 forbids reading a checkpoint that weights_only=True '
+                        'rejects. Unset it, or re-save the state dict with torch.save of the tensor dict only.')
+                update_status(f'Falling back to torch.load(weights_only=False) for {model_path} '
+                              f'(sha256 {_short_sha256(model_path)[:16]}). Pickles can run code, so this is '
+                              'only safe for the official release from the pinned URL.', NAME)
+                loaded = torch.load(model_path, map_location='cpu', weights_only=False)
+            return loaded
+        except TypeError:  # torch without the weights_only keyword
+            return torch.load(model_path, map_location='cpu')
+        except Exception as error:  # noqa: BLE001 - classified below
+            if isinstance(error, (EOFError, zipfile.BadZipFile)):
+                raise RuntimeError(
+                    f'{model_path} is a truncated download (torch.load hit {error!r}). Delete it and rerun the '
+                    'cell, or copy the official codeformer.pth into that folder.'
+                ) from error
+            if attempt == 0:
+                strict_error = error
+                update_status(f'weights_only=True refused {os.path.basename(model_path)}: {error}', NAME)
+                continue
+            if attempt == 1:
+                update_status(f'Allowlisted strict load still refused {os.path.basename(model_path)}: {error}',
+                              NAME)
+                continue
             raise RuntimeError(
-                f'{model_path} could not be read by torch.load: {nested!r}. Delete the file to redownload '
-                'it, or copy the official codeformer.pth into that folder.'
-            ) from nested
-        update_status(f'CodeFormer checkpoint needed weights_only=False ({error!r})', NAME)
-        return loaded
+                f'{model_path} could not be read by torch.load (weights_only=True said {strict_error!r}; '
+                f'weights_only=False said {error!r}). Delete the file to redownload the official '
+                'codeformer.pth, or place a v0.1.0 checkpoint in that folder.'
+            ) from error
+    raise RuntimeError(f'{model_path} could not be loaded.')  # pragma: no cover - loop always returns/raises
+
+
+def _select_state_dict(checkpoint: Any, model_path: str) -> Any:
+    """Pick the tensor dictionary out of a CodeFormer release file, ignoring metadata entries."""
+    if not isinstance(checkpoint, dict):
+        return checkpoint
+    metadata = sorted(str(key) for key, value in checkpoint.items() if not isinstance(value, dict))
+    if metadata:
+        update_status(f'CodeFormer checkpoint entries that are not state dicts: {metadata}', NAME)
+    for key in ('params_ema', 'params'):
+        state = checkpoint.get(key)
+        if isinstance(state, dict) and state:
+            return state
+    tensors = {key: value for key, value in checkpoint.items()
+               if hasattr(value, 'detach') or hasattr(value, 'shape')}
+    if tensors:
+        update_status('The checkpoint has no params_ema/params wrapper; using its tensor entries directly.',
+                      NAME)
+        return tensors
+    raise RuntimeError(
+        f'{model_path} holds no CodeFormer weights (top-level keys: {sorted(str(key) for key in checkpoint)[:12]}). '
+        "Expected 'params_ema' or 'params' from the official v0.1.0 release; delete the file to redownload it.")
 
 
 def _load_gpen() -> Any:

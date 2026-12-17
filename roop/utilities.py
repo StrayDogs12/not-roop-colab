@@ -246,12 +246,19 @@ def get_legacy_model_directories() -> List[str]:
 def find_model(filename: str) -> Optional[str]:
     for directory in [get_model_directory()] + get_legacy_model_directories():
         candidate = os.path.join(directory, filename)
-        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
-            return candidate
+        if not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
+            continue
+        if looks_like_error_page(read_file_head(candidate)):
+            # An interrupted run before the atomic download existed can leave an HTML page under the
+            # weight name; reusing it would only produce a confusing load error later.
+            print(f'[ROOP.DOWNLOAD] ignoring {candidate}: it holds an error page, not a model. '
+                  'It will be downloaded again.')
+            continue
+        return candidate
     return None
 
 
-def read_file_head(path: str, size: int = 8) -> bytes:
+def read_file_head(path: str, size: int = 64) -> bytes:
     try:
         with open(path, 'rb') as handle:
             return handle.read(size)
@@ -259,22 +266,104 @@ def read_file_head(path: str, size: int = 8) -> bytes:
         return b''
 
 
-def looks_like_torch_weight(path: str) -> bool:
-    """PyTorch saves are either a zip container (PK..) or a legacy pickle (byte >= 0x80)."""
+FILE_KINDS = {
+    '.pth': 'torch',
+    '.pt': 'torch',
+    '.bin': 'torch',
+    '.task': 'mediapipe',
+    '.tflite': 'tflite',
+    '.onnx': 'onnx',
+    '.zip': 'zip',
+}
+KIND_LABELS = {
+    'torch': 'PyTorch weight',
+    'mediapipe': 'MediaPipe task bundle',
+    'tflite': 'TFLite model',
+    'onnx': 'ONNX model',
+    'zip': 'zip archive',
+    'binary': 'binary file',
+}
+
+
+def payload_name(path: str) -> str:
+    """Name a file will carry once it is in place, ignoring the in-progress .part suffix."""
+    name = os.path.basename(path)
+    return name[:-5] if name.endswith('.part') else name
+
+
+def file_kind(path: str) -> str:
+    """Which container format a payload is expected to have, based on its extension."""
+    extension = os.path.splitext(payload_name(path))[1].lower()
+    return FILE_KINDS.get(extension, 'binary')
+
+
+def looks_like_error_page(head: bytes) -> bool:
+    """True for HTML/XML/JSON/plain-text bodies, which is what a failed download really returns.
+
+    A model container always carries at least one NUL or high byte inside its first 64 bytes, so
+    readable ASCII there means the link answered with a page instead of the file.
+    """
+    if not head:
+        return True
+    body = head.lstrip(b'\xef\xbb\xbf \t\r\n')
+    lowered = body[:24].lower()
+    if lowered.startswith((b'<!', b'<html', b'<?xml', b'<?php', b'{"', b'[{', b'[\x22', b'[{"')):
+        return True
+    if lowered.startswith((b'not found', b'error', b'forbidden', b'access denied', b'bad request',
+                           b'moved permanently', b'<!doctype')):
+        return True
+    try:
+        text = body.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    stripped = text.strip()
+    if not stripped or '\x00' in stripped:
+        return False
+    return stripped.isascii() and all(character.isprintable() or character in '\r\n\t' for character in text)
+
+
+def _first_payload_byte(head: bytes) -> int:
+    for byte in head:
+        if byte:
+            return byte
+    return 0
+
+
+def looks_like_payload(path: str) -> bool:
+    """Whether a downloaded file matches the container its extension promises.
+
+    Only obviously wrong payloads (error pages, empty files) are rejected; a valid zip, flatbuffer,
+    pickle or protobuf container is accepted even when it is not a PyTorch archive, because MediaPipe
+    .task files and ONNX models legitimately start with other magic bytes.
+    """
     head = read_file_head(path)
-    return head[:4] == b'PK\x03\x04' or (bool(head) and head[0] >= 0x80)
+    if not head or looks_like_error_page(head):
+        return False
+    kind = file_kind(path)
+    if kind == 'zip':
+        return b'PK\x03\x04' in head[:16]
+    if kind == 'torch':
+        return b'PK\x03\x04' in head[:16] or _first_payload_byte(head) >= 0x80
+    if kind in ('mediapipe', 'tflite'):
+        return b'PK\x03\x04' in head or b'TFL3' in head or _first_payload_byte(head) >= 0x80
+    return True
 
 
 def validate_weight(path: str, url: str) -> None:
+    """Reject a download that cannot be the file we asked for, before it is renamed into place."""
     if os.path.getsize(path) == 0:
         raise RuntimeError(f'Downloaded {url} into {path}, but the file is empty. Rerun the setup cell '
                            'or place the weight file there manually.')
-    if not looks_like_torch_weight(path):
-        preview = read_file_head(path, 200).decode('utf-8', 'replace').strip()
-        raise RuntimeError(
-            f'The file downloaded from {url} to {path} is not a PyTorch weight (it starts with '
-            f'{preview[:120]!r}). That usually means the link answered with an HTML error page: '
-            'check the release tag/asset name, or copy the weight into the models folder manually.')
+    if looks_like_payload(path):
+        return
+    label = KIND_LABELS.get(file_kind(path), 'binary file')
+    preview = read_file_head(path, 200).decode('utf-8', 'replace').strip()
+    hint = ('the link answered with a page instead of the file: check the release tag/asset name, or copy '
+            'the file there manually') if looks_like_error_page(read_file_head(path)) else \
+        f'the bytes do not look like a {label}: check the URL, or copy the file there manually'
+    raise RuntimeError(
+        f'The file downloaded from {url} to {path} is not a {label} (it starts with '
+        f'{preview[:120]!r}). That usually means {hint}.')
 
 
 def conditional_download(download_directory_path: str, urls: List[str]) -> None:

@@ -361,6 +361,96 @@ class EnhancerCodeformerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'truncated download'):
             self.load(torch_module=torch_module)
 
+    def test_weights_only_refusal_falls_back_instead_of_failing_the_run(self):
+        # torch>=2.6 defaults to weights_only=True, which refuses the metadata in the official
+        # codeformer.pth (e.g. the key 'label_txt'). That must not end the run: try strict, then the
+        # allowlist, then a pickle load, and say so in the log.
+        attempts = []
+
+        class UnpicklingError(Exception):
+            pass
+
+        def load(path, map_location=None, weights_only=None):
+            attempts.append(weights_only)
+            if weights_only:
+                raise UnpicklingError("Weights key 'label_txt' not allowed.")
+            return {'params_ema': {'g.code': 'tensor'}, 'params': {'g.code': 'tensor'},
+                    'label_txt': ['class', 'list']}
+
+        torch_module = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            device=lambda name: name,
+            load=load)
+        with patch.dict(os.environ, {}, clear=False):
+            self.load(torch_module=torch_module)
+        self.assertEqual(attempts, [True, True, False])
+        self.assertEqual(self.calls['state'], {'g.code': 'tensor'})
+        self.assertTrue(self.calls['eval'])
+
+    def test_the_fallback_is_announced(self):
+        messages = []
+
+        def load(path, map_location=None, weights_only=None):
+            if weights_only:
+                raise Exception("Weights key 'label_txt' not allowed.")
+            return {'params_ema': {'g.code': 'tensor'}}
+
+        torch_module = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            device=lambda name: name,
+            load=load)
+        with patch.object(self.enhancer, 'update_status', lambda message, name: messages.append(message)):
+            self.load(torch_module=torch_module)
+        self.assertTrue(any('weights_only=True refused' in message for message in messages), messages)
+        self.assertTrue(any('weights_only=False' in message and 'sha256' in message for message in messages),
+                        messages)
+
+    def test_safe_globals_are_allowlisted_before_giving_up_on_strict(self):
+        added = []
+
+        def load(path, map_location=None, weights_only=None):
+            if weights_only and not added:
+                raise Exception("Weights key 'label_txt' not allowed.")
+            return {'params_ema': {'g.code': 'tensor'}}
+
+        torch_module = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            device=lambda name: name,
+            load=load,
+            serialization=types.SimpleNamespace(add_safe_globals=lambda values: added.append(list(values))))
+        self.load(torch_module=torch_module)
+        self.assertTrue(added, 'torch.serialization.add_safe_globals should be tried first')
+        flat = [item.__name__ for group in added for item in group]
+        self.assertTrue(any(name in ('Namespace', 'encode') for name in flat), flat)
+        self.assertEqual(self.calls['state'], {'g.code': 'tensor'})
+
+    def test_the_pickle_fallback_can_be_switched_off(self):
+        def load(path, map_location=None, weights_only=None):
+            if weights_only:
+                raise Exception("Weights key 'label_txt' not allowed.")
+            return {'params_ema': {'g.code': 'tensor'}}
+
+        torch_module = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            device=lambda name: name,
+            load=load)
+        with patch.dict(os.environ, {'ROOP_ALLOW_UNSAFE_LOAD': '0'}):
+            with self.assertRaisesRegex(RuntimeError, 'ROOP_ALLOW_UNSAFE_LOAD=0'):
+                self.load(torch_module=torch_module)
+
+    def test_a_checkpoint_of_only_metadata_names_its_keys(self):
+        def load(path, map_location=None, weights_only=None):
+            if weights_only:
+                raise Exception("Weights key 'label_txt' not allowed.")
+            return {'label_txt': ['a', 'b'], 'config': 'not tensors'}
+
+        torch_module = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            device=lambda name: name,
+            load=load)
+        with self.assertRaisesRegex(RuntimeError, 'holds no CodeFormer weights'):
+            self.load(torch_module=torch_module)
+
     def test_an_import_failure_is_not_swallowed(self):
         with patch.dict(sys.modules, {'torch': None}):
             with self.assertRaisesRegex(RuntimeError, 'PyTorch is not importable'):

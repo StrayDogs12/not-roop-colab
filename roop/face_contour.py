@@ -12,6 +12,9 @@ import numpy as np
 
 _FACE_LANDMARKER: Any = None
 _MODEL_LOCK = threading.Lock()
+# Once the model cannot be built, every frame must not retry it: that re-downloads megabytes and buries
+# the real reason in tqdm output. The first failure is kept and re-raised.
+_MODEL_ERROR: Optional[BaseException] = None
 _MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
@@ -40,25 +43,56 @@ def check_dependencies() -> None:
 
 
 def _get_landmarker() -> Any:
-    global _FACE_LANDMARKER
+    global _FACE_LANDMARKER, _MODEL_ERROR
     with _MODEL_LOCK:
         if _FACE_LANDMARKER is None:
-            check_dependencies()
-            import mediapipe as mp
-            from roop.utilities import conditional_download, resolve_relative_path
-
-            model_path = resolve_relative_path("../checkpoints/face_landmarker.task")
-            if not os.path.isfile(model_path):
-                conditional_download(os.path.dirname(model_path), [_MODEL_URL])
-            options = mp.tasks.vision.FaceLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=model_path),
-                running_mode=mp.tasks.vision.RunningMode.IMAGE,
-                num_faces=10,
-                min_face_detection_confidence=0.4,
-                min_face_presence_confidence=0.4,
-            )
-            _FACE_LANDMARKER = mp.tasks.vision.FaceLandmarker.create_from_options(options)
+            if _MODEL_ERROR is not None:
+                raise RuntimeError(
+                    f"The face contour mask was already unusable: {_MODEL_ERROR}. Fix the cause and restart "
+                    "the runtime; this frame is not retried on its own."
+                ) from _MODEL_ERROR
+            try:
+                _FACE_LANDMARKER = _build_landmarker()
+            except BaseException as error:  # noqa: BLE001 - stored and re-raised per frame
+                _MODEL_ERROR = error
+                raise
     return _FACE_LANDMARKER
+
+
+def warm_up() -> None:
+    """Build the landmarker before the first frame so a missing model fails the run, not the middle of it."""
+    _get_landmarker()
+
+
+def reset_cache() -> None:
+    """Forget the cached model/failure (used by tests and after a manual fix on disk)."""
+    global _FACE_LANDMARKER, _MODEL_ERROR
+    with _MODEL_LOCK:
+        _FACE_LANDMARKER = None
+        _MODEL_ERROR = None
+
+
+def _build_landmarker() -> Any:
+    check_dependencies()
+    import mediapipe as mp
+    from roop.utilities import conditional_download, resolve_relative_path, looks_like_payload
+
+    # <checkout>/checkpoints is the folder wise.py uses for runtime assets, so a hand-placed file works too.
+    model_path = resolve_relative_path("../checkpoints/face_landmarker.task")
+    if not os.path.isfile(model_path) or not looks_like_payload(model_path):
+        if os.path.isfile(model_path):
+            print(f"[ROOP.DOWNLOAD] {model_path} is not a MediaPipe bundle; it is kept as "
+                  f"{model_path}.invalid and downloaded again.")
+            os.replace(model_path, model_path + '.invalid')
+        conditional_download(os.path.dirname(model_path), [_MODEL_URL])
+    options = mp.tasks.vision.FaceLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_path=model_path),
+        running_mode=mp.tasks.vision.RunningMode.IMAGE,
+        num_faces=10,
+        min_face_detection_confidence=0.4,
+        min_face_presence_confidence=0.4,
+    )
+    return mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
 
 def _face_box(face: Any) -> Optional[Tuple[float, float, float, float]]:
